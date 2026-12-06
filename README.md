@@ -21,6 +21,8 @@ the current interface; the video shows an earlier build. All content is syntheti
   Quick Look share images. Image bytes are kept even if the original is deleted.
 - Fetches cached link cards with a title, description and preview image. Search
   matches that metadata and the resolved URL, including shortened Maps links.
+- Searches link titles and descriptions in copied text, too. A short page excerpt
+  can find a clip when its text and metadata don't match. Page matches rank last.
 - Shows website favicons for links and the source-app icon for plain text.
 - Saves the active Chrome page URL and title alongside copied text. Both are
   searchable and selectable in the details. Capture runs in a background worker.
@@ -159,6 +161,13 @@ Private/local network targets are not fetched. Existing links are filled in
 on a background worker, with the selected link prioritized. Successful metadata
 is kept for 30 days; failed requests wait a day before retrying. Cached previews
 and metadata search work offline. Pasting always uses the original copied URL.
+
+The same worker fetches up to three explicit HTTPS links in newly copied or
+re-copied text. It skips links with query strings and doesn't fetch their images.
+It doesn't scan older text clips for links. For both standalone and embedded
+links, the worker indexes up to 2,000 characters of headings and main text.
+It skips common navigation, footers, and scripts. Pages that need JavaScript
+may not have an excerpt. Search never makes a network request.
 
 The app has no account, sync or analytics service. Document previews use macOS
 Quick Look and installed preview extensions.

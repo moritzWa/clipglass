@@ -66,7 +66,7 @@ impl Store {
     }
 
     pub fn link(&self, id: &str) -> Option<crate::links::Link> {
-        self.conn.prepare_cached("SELECT p.text,COALESCE(m.final_url,p.text),COALESCE(m.title,''),COALESCE(m.description,''),COALESCE(m.site,''),COALESCE(m.image_path,''),COALESCE(m.icon_path,'') FROM parts p LEFT JOIN link_metadata m ON m.entry_id=p.entry_id WHERE p.entry_id=?1 AND p.kind='link' LIMIT 1").ok()?.query_row([id], |r| Ok(crate::links::Link{url:r.get(0)?, final_url:r.get(1)?,title:r.get(2)?,description:r.get(3)?,site:r.get(4)?,image_path:r.get(5)?,icon_path:r.get(6)?})).ok()
+        self.conn.prepare_cached("SELECT p.text,COALESCE(m.final_url,p.text),COALESCE(m.title,''),COALESCE(m.description,''),COALESCE(m.site,''),COALESCE(m.image_path,''),COALESCE(m.icon_path,'') FROM parts p LEFT JOIN link_metadata m ON m.entry_id=p.entry_id WHERE p.entry_id=?1 AND p.kind='link' LIMIT 1").ok()?.query_row([id], |r| Ok(crate::links::Link{url:r.get(0)?, final_url:r.get(1)?,title:r.get(2)?,description:r.get(3)?,site:r.get(4)?,image_path:r.get(5)?,icon_path:r.get(6)?,excerpt:String::new()})).ok()
     }
 
     pub fn list_title(&self, hit: &Hit) -> String {
@@ -192,6 +192,13 @@ impl Store {
             CREATE TABLE IF NOT EXISTS entry_search_map(entry_id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE);
             CREATE TABLE IF NOT EXISTS entry_origin(entry_id TEXT PRIMARY KEY, copy_token TEXT NOT NULL, url TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '');
             CREATE TABLE IF NOT EXISTS link_metadata(entry_id TEXT PRIMARY KEY, url TEXT NOT NULL, final_url TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, site TEXT NOT NULL, image_path TEXT NOT NULL, icon_path TEXT NOT NULL, retry_after INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS linked_pages(entry_id TEXT NOT NULL, url TEXT NOT NULL, embedded INTEGER NOT NULL, metadata TEXT NOT NULL DEFAULT '', excerpt TEXT NOT NULL DEFAULT '', retry_after INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(entry_id,url));
+            CREATE INDEX IF NOT EXISTS linked_pages_pending ON linked_pages(embedded,retry_after);
+            CREATE INDEX IF NOT EXISTS linked_pages_url ON linked_pages(url,embedded,retry_after);
+            CREATE VIRTUAL TABLE IF NOT EXISTS page_search USING fts5(excerpt, tokenize='unicode61', prefix='2 3');
+            CREATE TRIGGER IF NOT EXISTS remove_page_search AFTER DELETE ON entry_search_map BEGIN
+                DELETE FROM page_search WHERE rowid=old.seq;
+            END;
             CREATE INDEX IF NOT EXISTS parts_links ON parts(kind,entry_id);
             ",
         )
@@ -318,6 +325,38 @@ impl Store {
                 }
             }
         }
+        // Body-only matches are always below copied text, OCR and metadata,
+        // even when the body contains the exact phrase and primary text doesn't.
+        let body_sql = format!(
+            "SELECT e.id,COALESCE(e.title,''),e.created_at,COALESCE(e.source_name,''),COALESCE(e.categories,''),COALESCE(e.source_path,''),snippet(page_search,0,char(1),char(2),'…',24) FROM page_search p JOIN entry_search_map m ON m.seq=p.rowid JOIN entries e ON e.id=m.entry_id WHERE page_search MATCH ?1 AND ({predicate}) ORDER BY p.rowid DESC LIMIT ?2"
+        );
+        let Ok(mut body_stmt) = self.conn.prepare_cached(&body_sql) else {
+            return results;
+        };
+        let mut seen: std::collections::HashSet<_> =
+            results.iter().map(|hit| hit.id.clone()).collect();
+        for fts in search_tiers(terms) {
+            // Each indexed row maps to one clip. At most results.len() rows
+            // can be duplicates, so LIMIT still leaves room for every new hit.
+            let Ok(rows) = body_stmt.query_map(params![fts, limit as i64], |r| {
+                let mut hit = row_hit(r)?;
+                hit.excerpt = Some(format!(
+                    "Page: {}",
+                    compact_excerpt(&r.get::<_, String>(6)?)
+                ));
+                Ok(hit)
+            }) else {
+                continue;
+            };
+            for hit in rows.flatten() {
+                if seen.insert(hit.id.clone()) {
+                    results.push(hit);
+                }
+                if results.len() == limit {
+                    return results;
+                }
+            }
+        }
         results
     }
 
@@ -408,6 +447,9 @@ impl Store {
             )
             .ok()?;
         tx.execute("INSERT INTO entry_origin(entry_id,copy_token,url,title) VALUES(?1,?2,'','') ON CONFLICT(entry_id) DO UPDATE SET copy_token=excluded.copy_token,url='',title=''",params![id,token]).ok()?;
+        if crate::links::web_url(text).is_none() {
+            queue_embedded_links(&tx, &id, text).ok()?;
+        }
         if had_origin {
             refresh_search_entry(&tx, &id).ok()?;
         }
@@ -655,6 +697,34 @@ impl Store {
     }
 }
 
+fn queue_embedded_links(conn: &Connection, id: &str, text: &str) -> rusqlite::Result<()> {
+    for url in crate::links::embedded_urls(text) {
+        conn.execute(
+            "INSERT OR IGNORE INTO linked_pages(entry_id,url,embedded) VALUES (?1,?2,1)",
+            params![id, url],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn save_embedded_link(
+    conn: &mut Connection,
+    id: &str,
+    link: &crate::links::Link,
+    retry: i64,
+    success: bool,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    let metadata = [&link.title, &link.description, &link.final_url, &link.site]
+        .map(String::as_str)
+        .join("\n");
+    tx.execute("UPDATE linked_pages SET retry_after=?3, metadata=CASE WHEN ?4 THEN ?5 ELSE metadata END, excerpt=CASE WHEN ?4 THEN ?6 ELSE excerpt END WHERE entry_id=?1 AND url=?2 AND embedded=1", params![id,link.url,retry,success,metadata,link.excerpt])?;
+    if success {
+        refresh_search_entry(&tx, id)?;
+    }
+    tx.commit()
+}
+
 pub fn save_link(
     conn: &mut Connection,
     id: &str,
@@ -663,6 +733,7 @@ pub fn save_link(
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     tx.execute("INSERT INTO link_metadata(entry_id,url,final_url,title,description,site,image_path,icon_path,retry_after) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE EXISTS(SELECT 1 FROM entries WHERE id=?1) ON CONFLICT(entry_id) DO UPDATE SET url=excluded.url,final_url=excluded.final_url,title=excluded.title,description=excluded.description,site=excluded.site,image_path=excluded.image_path,icon_path=excluded.icon_path,retry_after=excluded.retry_after",params![id,link.url,link.final_url,link.title,link.description,link.site,link.image_path,link.icon_path,retry])?;
+    tx.execute("INSERT INTO linked_pages(entry_id,url,embedded,excerpt) SELECT ?1,?2,0,?3 WHERE EXISTS(SELECT 1 FROM entries WHERE id=?1) AND ?3<>'' ON CONFLICT(entry_id,url) DO UPDATE SET excerpt=excluded.excerpt", params![id,link.url,link.excerpt])?;
     refresh_search_entry(&tx, id)?;
     tx.commit()
 }
@@ -679,10 +750,11 @@ fn refresh_search_entry(conn: &Connection, id: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM entry_search_map WHERE entry_id = ?1", [id])?;
     conn.execute(
         "INSERT INTO entry_search(rowid, title, text, entry_id)
-         SELECT ?2, COALESCE(title, ''), COALESCE((SELECT group_concat(text, char(10)) FROM parts WHERE entry_id = e.id AND kind IN ('text', 'link', 'ocr')), '') || char(10) || COALESCE((SELECT title || char(10) || description || char(10) || final_url || char(10) || site FROM link_metadata WHERE entry_id=e.id), '') || char(10) || COALESCE((SELECT url || char(10) || title FROM entry_origin WHERE entry_id=e.id), ''), id
+         SELECT ?2, COALESCE(title, ''), COALESCE((SELECT group_concat(text, char(10)) FROM parts WHERE entry_id = e.id AND kind IN ('text', 'link', 'ocr')), '') || char(10) || COALESCE((SELECT title || char(10) || description || char(10) || final_url || char(10) || site FROM link_metadata WHERE entry_id=e.id), '') || char(10) || COALESCE((SELECT url || char(10) || title FROM entry_origin WHERE entry_id=e.id), '') || char(10) || COALESCE((SELECT group_concat(NULLIF(metadata,''), char(10)) FROM linked_pages WHERE entry_id=e.id), ''), id
          FROM entries e WHERE id = ?1", params![id, previous_seq],
     )?;
     let seq = conn.last_insert_rowid();
+    conn.execute("INSERT INTO page_search(rowid, excerpt) SELECT ?1, group_concat(excerpt, char(10)) FROM linked_pages WHERE entry_id=?2 AND excerpt<>'' HAVING count(*)>0", params![seq,id])?;
     conn.execute(
         "INSERT INTO entry_search_map(entry_id, seq) VALUES (?1, ?2)",
         params![id, seq],
@@ -1115,6 +1187,46 @@ mod tests {
         assert_eq!(reopened.search("blue bottle", 10).len(), 1);
     }
 
+    #[test]
+    fn embedded_metadata_and_excerpts_are_searchable_but_body_matches_rank_last() {
+        let mut f = Fixture::new();
+        let note = "A copied post: https://www.example.com/clinic";
+        assert!(f.store.insert_text(note, None));
+        let (id, _) = f.store.record_text_source(note, "Example", "").unwrap();
+        assert_eq!(
+            f.store
+                .conn
+                .query_row("SELECT count(*) FROM linked_pages", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let link = crate::links::Link {
+            url: "https://www.example.com/clinic".into(),
+            title: "Targeted Ultrasound".into(),
+            description: "Noninvasive outpatient treatment".into(),
+            excerpt: "The center offers histotripsy research and targeted ultrasound".into(),
+            ..Default::default()
+        };
+        save_embedded_link(&mut f.store.conn, &id, &link, i64::MAX, true).unwrap();
+        assert_eq!(f.store.search("outpatient", 10)[0].id, id);
+        let body = f.store.search("histotripsy", 10);
+        assert_eq!(body[0].id, id);
+        assert!(body[0].excerpt.as_deref().unwrap().starts_with("Page: "));
+        assert_eq!(f.store.search("targeted ultrasound", 10).len(), 1);
+        assert!(f.store.filtered("histotripsy", 10, Some("link")).is_empty());
+        assert_eq!(f.store.filtered("histotripsy", 10, Some("text")).len(), 1);
+        assert_eq!(f.store.preview(&id).unwrap().text, note);
+        f.store.insert_text("A histotripsy-focused note", None);
+        let text_id = f.store.recent(1)[0].id.clone();
+        f.store.insert_text(note, None);
+        let hits = f.store.search("histotripsy", 10);
+        assert_eq!(
+            hits.into_iter().map(|h| h.id).collect::<Vec<_>>(),
+            [text_id, id]
+        );
+    }
+
     struct Fixture {
         store: Store,
         dir: PathBuf,
@@ -1528,6 +1640,39 @@ mod tests {
     #[ignore = "explicit synthetic performance run"]
     fn benchmark_100k_synthetic_entries() {
         let mut fixture = Fixture::new();
+        let real_links = if let Some(path) = std::env::var_os("CLIP_BENCH_LINK_DB") {
+            let source =
+                Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+            let mut stmt = source.prepare("SELECT p.text, COALESCE(m.title,''), COALESCE(m.description,''), COALESCE(m.final_url,''), COALESCE(m.site,'') FROM parts p LEFT JOIN link_metadata m ON m.entry_id=p.entry_id WHERE p.kind='link'").unwrap();
+            let links: Vec<crate::links::Link> = stmt
+                .query_map([], |r| {
+                    Ok(crate::links::Link {
+                        url: r.get(0)?,
+                        title: r.get(1)?,
+                        description: r.get(2)?,
+                        final_url: r.get(3)?,
+                        site: r.get(4)?,
+                        ..Default::default()
+                    })
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let count = links.len();
+            for link in links {
+                if fixture.store.insert_text(&link.url, None) {
+                    let id = fixture.store.recent(1)[0].id.clone();
+                    save_link(&mut fixture.store.conn, &id, &link, i64::MAX).unwrap();
+                }
+            }
+            count
+        } else {
+            0
+        };
+        println!(
+            "Corpus: {real_links} local link rows plus 100000 synthetic clips (20000 with metadata and page excerpts)"
+        );
         let tx = fixture.store.conn.transaction().unwrap();
         {
             let mut entry = tx.prepare_cached(
@@ -1536,11 +1681,22 @@ mod tests {
             let mut index = tx
                 .prepare_cached("INSERT INTO parts_fts(text, entry_id) VALUES (?1, ?2)")
                 .unwrap();
+            let page = "The main page excerpt explains a sample therapy, exact thresholds, and research updates. ".repeat(22);
+            let mut metadata = tx.prepare_cached("INSERT INTO linked_pages(entry_id,url,embedded,metadata,excerpt,retry_after) VALUES(?1,'https://example.com/fixture',1,?2,?3,9223372036854775807)").unwrap();
             for n in 0..100_000 {
                 let id = format!("synthetic-{n:06}");
                 let text = format!("Synthetic clipboard record {n} project bucket{}", n % 1000);
                 entry.execute(params![id, text]).unwrap();
                 index.execute(params![text, id]).unwrap();
+                if n % 5 == 0 {
+                    metadata
+                        .execute(params![
+                            id,
+                            format!("Zinnia metadata metadataonly{n}"),
+                            page
+                        ])
+                        .unwrap();
+                }
                 refresh_search_entry(&tx, &id).unwrap();
             }
         }
@@ -1553,6 +1709,9 @@ mod tests {
             ("hyphen", "synthetic-clipboard"),
             ("near", "clipboard project"),
             ("prefix", "clipb proj"),
+            ("metadata", "zinnia metadata"),
+            ("body", "sample therapy"),
+            ("body prefix", "sampl ther"),
             ("miss", "missingvalue"),
         ] {
             let mut times = Vec::new();

@@ -14,7 +14,22 @@ paste payloads. Search uses disjoint FTS5 passes in rowid order, not a sort over
 every broad match. Excerpts are generated only for returned rows in the same
 MATCH cursor. No embeddings, network calls or schema rebuilds are required.
 
-Two explicit 100k-entry debug benchmark runs measured p95 of 1.2 to 1.9 ms for
+Link search tests cover embedded URL limits, query-string exclusion, main-text
+extraction, duplicate suppression, ranking, type filters, and unchanged paste
+content. Page excerpts use a separate FTS5 index so a body-only hit never
+outranks a copied-text or metadata hit.
+
+Set `CLIP_BENCH_LINK_DB` to a local Clipglass history database when running the
+ignored `benchmark_100k_synthetic_entries` test to include copied link URLs and
+their cached metadata. The benchmark opens that database read-only, uses a
+temporary fixture, and reports counts and timings only. It makes no requests.
+
+One local debug run used 424 copied link entries and 100,000 synthetic clips,
+including 20,000 with metadata and page excerpts. At p95, metadata queries took
+0.7 ms, page phrases 3.3 ms, and page prefixes 6.6 ms. A broad proximity query
+took 24.5 ms. These timings include search and snippets, not UI rendering.
+
+Before page indexing, two explicit 100k-entry debug runs measured p95 of 1.2 to 1.9 ms for
 common terms, 1.2 to 2.7 ms for phrases, 1.1 to 2.3 ms for hyphenated phrases,
 11.3 to 19.4 ms for broad prefix fallback and 34.4 to 53.9 ms for a deliberately
 broad proximity query. Empty/missing searches stayed below 0.6 ms. These are

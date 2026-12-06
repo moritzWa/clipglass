@@ -18,6 +18,7 @@ pub struct Link {
     pub final_url: String,
     pub title: String,
     pub description: String,
+    pub excerpt: String,
     pub site: String,
     pub image_path: String,
     pub icon_path: String,
@@ -26,6 +27,46 @@ pub struct Link {
 pub struct Job {
     pub id: String,
     pub url: String,
+    embedded: bool,
+}
+
+/// Limit automatic requests from prose. Do not send query strings (which can
+/// carry tokens), fragments, or arbitrary bare domains found in copied text.
+pub fn embedded_urls(text: &str) -> Vec<String> {
+    let end = text.floor_char_boundary(text.len().min(16_384));
+    let prefix = &text[..end];
+    let text = if end == text.len() {
+        prefix
+    } else {
+        // A sliced URL could point to an entirely different page.
+        prefix
+            .rsplit_once(char::is_whitespace)
+            .map_or("", |(head, _)| head)
+    };
+    let mut urls = Vec::new();
+    for token in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\u{27}' | '`' | '[' | ']' | '(' | ')')
+    }) {
+        let token = token.trim_end_matches(['.', ',', ';', '!', ':']);
+        if !token.starts_with("https://") || token.len() > 4096 {
+            continue;
+        }
+        let Some(mut url) = web_url(token) else {
+            continue;
+        };
+        if url.query().is_some() {
+            continue;
+        }
+        url.set_fragment(None);
+        let url = url.to_string();
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+        if urls.len() == 3 {
+            break;
+        }
+    }
+    urls
 }
 pub struct Worker {
     jobs: SyncSender<Job>,
@@ -120,6 +161,7 @@ pub fn parse(
     if link.description.is_empty() {
         link.description = description;
     }
+    link.excerpt = page_excerpt(&doc);
     // Maps often returns generic social tags. Its resolved place path is useful,
     // stable metadata even when the HTML needs JavaScript. Never execute that JS.
     if matches!(
@@ -155,6 +197,77 @@ pub fn parse(
         }
     }
     (link, image.or(twitter_image), icon)
+}
+
+fn page_excerpt(doc: &Html) -> String {
+    let roots = Selector::parse("main, [role=main], article").unwrap();
+    let blocks = Selector::parse("h1, h2, h3, h4, h5, h6, p, li").unwrap();
+    let ignored = |name| {
+        matches!(
+            name,
+            "nav"
+                | "header"
+                | "footer"
+                | "aside"
+                | "form"
+                | "script"
+                | "style"
+                | "noscript"
+                | "template"
+                | "svg"
+        )
+    };
+    let root = doc
+        .select(&roots)
+        .next()
+        .unwrap_or_else(|| doc.root_element());
+    let mut out = String::new();
+    let mut remaining = 2_000;
+    for block in root.select(&blocks) {
+        if block
+            .ancestors()
+            .filter_map(scraper::ElementRef::wrap)
+            .chain(std::iter::once(block))
+            .any(|e| {
+                ignored(e.value().name())
+                    || e.value().attr("hidden").is_some()
+                    || e.value().attr("aria-hidden") == Some("true")
+            })
+        {
+            continue;
+        }
+        // Descendant text under a nested block is emitted by that block only.
+        for node in block.descendants().filter(|n| n.value().is_text()) {
+            if node
+                .ancestors()
+                .take_while(|a| a.id() != block.id())
+                .filter_map(scraper::ElementRef::wrap)
+                .any(|e| {
+                    ignored(e.value().name())
+                        || e.value().attr("hidden").is_some()
+                        || e.value().attr("aria-hidden") == Some("true")
+                        || blocks.matches(&e)
+                })
+            {
+                continue;
+            }
+            for word in node.value().as_text().unwrap().split_whitespace() {
+                if !out.is_empty() {
+                    out.push(' ');
+                    remaining -= 1;
+                }
+                let mut chars = word.chars();
+                for c in chars.by_ref().take(remaining) {
+                    out.push(c);
+                    remaining -= 1;
+                }
+                if remaining <= 1 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn public_ip(ip: IpAddr) -> bool {
@@ -217,6 +330,7 @@ fn fetch(input: &str, limit: usize, allow_local: bool, cache: &Path) -> Option<R
             .args([
                 "-q",
                 "--silent",
+                "--globoff",
                 "--compressed",
                 "--proxy",
                 "",
@@ -357,6 +471,7 @@ impl Worker {
         let _ = self.jobs.try_send(Job {
             id: id.into(),
             url: url.into(),
+            embedded: false,
         });
     }
 }
@@ -375,10 +490,22 @@ fn run(dir: PathBuf, incoming: Receiver<Job>, outgoing: SyncSender<String>) {
     let mut count = 0;
     trim_cache(&cache);
     loop {
-        let job=match incoming.try_recv() {
-            Ok(job)=>Some(job),
-            Err(mpsc::TryRecvError::Disconnected)=>break,
-            Err(mpsc::TryRecvError::Empty)=>conn.query_row("SELECT p.entry_id,p.text FROM parts p JOIN entries e ON e.id=p.entry_id LEFT JOIN link_metadata m ON m.entry_id=p.entry_id WHERE p.kind='link' AND (m.entry_id IS NULL OR m.retry_after < ?1) ORDER BY COALESCE(e.updated_at,e.created_at) DESC,e.id DESC LIMIT 1",[now()],|r|Ok(Job{id:r.get(0)?,url:r.get(1)?})).ok(),
+        let job = match incoming.try_recv() {
+            Ok(job) => Some(job),
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => {
+                let embedded = || {
+                    conn.query_row("SELECT entry_id,url FROM linked_pages WHERE embedded=1 AND retry_after < ?1 ORDER BY retry_after LIMIT 1", [now()], |r| Ok(Job{id:r.get(0)?,url:r.get(1)?,embedded:true})).ok()
+                };
+                let standalone = || {
+                    conn.query_row("SELECT p.entry_id,p.text FROM parts p JOIN entries e ON e.id=p.entry_id LEFT JOIN link_metadata m ON m.entry_id=p.entry_id WHERE p.kind='link' AND (m.entry_id IS NULL OR m.retry_after < ?1) ORDER BY COALESCE(e.updated_at,e.created_at) DESC,e.id DESC LIMIT 1",[now()],|r|Ok(Job{id:r.get(0)?,url:r.get(1)?,embedded:false})).ok()
+                };
+                if count % 3 == 2 {
+                    embedded().or_else(standalone)
+                } else {
+                    standalone().or_else(embedded)
+                }
+            }
         };
         let job = match job {
             Some(job) => job,
@@ -403,6 +530,10 @@ fn process(
     local: bool,
     output: &SyncSender<String>,
 ) {
+    if job.embedded {
+        process_embedded(conn, cache, job, local, output);
+        return;
+    }
     let fresh: bool = conn
         .query_row(
             "SELECT retry_after > ?2 FROM link_metadata WHERE entry_id=?1",
@@ -454,9 +585,85 @@ fn process(
     }
 }
 
+fn process_embedded(
+    conn: &mut Connection,
+    cache: &Path,
+    job: Job,
+    local: bool,
+    output: &SyncSender<String>,
+) {
+    // Reuse a recently processed page across clips. Embedded links do not
+    // download images or favicons and never change the original clip's type.
+    let cached = conn.query_row("SELECT metadata,excerpt,retry_after FROM linked_pages WHERE url=?1 AND embedded=1 AND retry_after>?2 AND metadata<>'' ORDER BY retry_after DESC LIMIT 1", params![job.url,now()], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?))).ok();
+    let (link, retry, success) = if let Some((metadata, excerpt, retry)) = cached {
+        let mut fields = metadata.splitn(4, '\n');
+        let field = |s: Option<&str>| s.unwrap_or_default().to_owned();
+        (
+            Link {
+                url: job.url,
+                title: field(fields.next()),
+                description: field(fields.next()),
+                final_url: field(fields.next()),
+                site: field(fields.next()),
+                excerpt,
+                ..Link::default()
+            },
+            retry,
+            true,
+        )
+    } else if let Some(r) =
+        fetch(&job.url, 1_500_000, local, cache).filter(|r| r.content_type.contains("html"))
+    {
+        (
+            parse(&String::from_utf8_lossy(&r.bytes), &job.url, &r.url).0,
+            now() + 30 * 86400,
+            true,
+        )
+    } else {
+        (
+            Link {
+                url: job.url,
+                ..Link::default()
+            },
+            now() + 86400,
+            false,
+        )
+    };
+    if crate::store::save_embedded_link(conn, &job.id, &link, retry, success).is_ok() && success {
+        let _ = output.try_send(job.id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn embedded_links_limit_requests_and_skip_queries() {
+        assert_eq!(
+            embedded_urls(
+                "A [clinic](https://one.example/place#x), https://one.example/place. https://skip.example/?token=abc https://two.example/ https://three.example/ https://four.example/"
+            ),
+            [
+                "https://one.example/place",
+                "https://two.example/",
+                "https://three.example/"
+            ]
+        );
+    }
+
+    #[test]
+    fn page_excerpt_keeps_main_text_and_ignores_boilerplate() {
+        let html = format!(
+            "<nav><p>Navigation noise</p></nav><main><h1>Care &amp; Research</h1><p>Actual <b>page</b> text<script>secretScript</script>.</p><p hidden>hidden content</p><aside><p>Sidebar noise</p></aside><p>{}</p></main><footer><p>Footer noise</p></footer>",
+            "continuation ".repeat(500)
+        );
+        let (page, _, _) = parse(&html, "https://example.com/", "https://example.com/");
+        assert!(page.excerpt.starts_with("Care & Research Actual page text"));
+        for unwanted in ["noise", "secretScript", "hidden content"] {
+            assert!(!page.excerpt.contains(unwanted));
+        }
+        assert!((1999..=2000).contains(&page.excerpt.chars().count()));
+    }
     #[test]
     fn metadata_parses_entities_attribute_order_and_relative_images() {
         let (m, image, icon) = parse(
