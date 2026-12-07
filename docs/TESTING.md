@@ -18,11 +18,15 @@ Link search tests cover embedded URL limits, query-string exclusion, main-text
 extraction, duplicate suppression, ranking, type filters, and unchanged paste
 content. Page excerpts use a separate FTS5 index so a body-only hit never
 outranks a copied-text or metadata hit.
+The Images filter skips page excerpts and still searches OCR and filenames.
 
 Set `CLIP_BENCH_LINK_DB` to a local Clipglass history database when running the
 ignored `benchmark_100k_synthetic_entries` test to include copied link URLs and
 their cached metadata. The benchmark opens that database read-only, uses a
 temporary fixture, and reports counts and timings only. It makes no requests.
+Set `CLIP_BENCH_ALL_PAGES=1` to give all 100,000 synthetic clips a 2,000-character
+page excerpt. The Images filter returned no hits in 0.12 ms at p95 for a phrase
+present in all those pages and absent from the image index.
 
 One local debug run used 424 copied link entries and 100,000 synthetic clips,
 including 20,000 with metadata and page excerpts. At p95, metadata queries took

@@ -288,10 +288,16 @@ impl Store {
                 .map(|rows| rows.filter_map(Result::ok).collect())
                 .unwrap_or_default();
         }
-        self.ranked_search(&terms, limit, &predicate)
+        self.ranked_search(&terms, limit, &predicate, kind != Some("image"))
     }
 
-    fn ranked_search(&self, terms: &[String], limit: usize, predicate: &str) -> Vec<Hit> {
+    fn ranked_search(
+        &self,
+        terms: &[String],
+        limit: usize,
+        predicate: &str,
+        include_page_text: bool,
+    ) -> Vec<Hit> {
         if limit == 0 {
             return Vec::new();
         }
@@ -324,6 +330,11 @@ impl Store {
                     return results;
                 }
             }
+        }
+        // Page text belongs to URL and text clips, never to image payloads or
+        // image files. OCR and filenames were already searched above.
+        if !include_page_text {
+            return results;
         }
         // Body-only matches are always below copied text, OCR and metadata,
         // even when the body contains the exact phrase and primary text doesn't.
@@ -1320,6 +1331,46 @@ mod tests {
     }
 
     #[test]
+    fn image_filter_keeps_ocr_and_filenames_but_skips_page_text() {
+        let mut f = Fixture::new();
+        assert!(f.store.insert_image(b"synthetic image", "png", None));
+        let image = f.store.recent(1)[0].id.clone();
+        f.store
+            .finish_ocr(&crate::ocr::Completed {
+                id: image.clone(),
+                text: Ok("A scan about histotripsy".into()),
+            })
+            .unwrap();
+        let path = f.store.files.join("histotripsy.PNG");
+        std::fs::write(&path, b"synthetic path fixture").unwrap();
+        assert!(f.store.insert_file(&path, None));
+        let file = f.store.recent(1)[0].id.clone();
+        let url = "https://histosonics.com/";
+        assert!(f.store.insert_text(url, None));
+        let link_id = f.store.recent(1)[0].id.clone();
+        let link = crate::links::Link {
+            url: url.into(),
+            title: "HistoSonics | Leader in Histotripsy".into(),
+            excerpt: "Minimally invasive care".into(),
+            ..Default::default()
+        };
+        save_link(&mut f.store.conn, &link_id, &link, i64::MAX).unwrap();
+        for limit in [1, 200] {
+            let images = f.store.filtered("histotripsy", limit, Some("image"));
+            assert_eq!(
+                images.iter().map(|h| &h.id).collect::<Vec<_>>(),
+                [&file, &image][..limit.min(2)]
+            );
+        }
+        assert!(f.store.filtered("minimally", 200, Some("image")).is_empty());
+        assert_eq!(
+            f.store.filtered("minimally", 200, Some("link"))[0].id,
+            link_id
+        );
+        assert_eq!(f.store.search("minimally", 80)[0].id, link_id);
+    }
+
+    #[test]
     fn image_files_get_thumbnails_without_changing_their_paste_type() {
         let mut fixture = Fixture::new();
         for name in [
@@ -1670,8 +1721,14 @@ mod tests {
         } else {
             0
         };
+        let page_stride = if std::env::var_os("CLIP_BENCH_ALL_PAGES").is_some() {
+            1
+        } else {
+            5
+        };
         println!(
-            "Corpus: {real_links} local link rows plus 100000 synthetic clips (20000 with metadata and page excerpts)"
+            "Corpus: {real_links} local link rows plus 100000 synthetic clips ({} with metadata and page excerpts)",
+            100_000 / page_stride,
         );
         let tx = fixture.store.conn.transaction().unwrap();
         {
@@ -1681,14 +1738,15 @@ mod tests {
             let mut index = tx
                 .prepare_cached("INSERT INTO parts_fts(text, entry_id) VALUES (?1, ?2)")
                 .unwrap();
-            let page = "The main page excerpt explains a sample therapy, exact thresholds, and research updates. ".repeat(22);
+            let mut page = "The main page excerpt explains a sample therapy, exact thresholds, and research updates. ".repeat(25);
+            page.truncate(2_000);
             let mut metadata = tx.prepare_cached("INSERT INTO linked_pages(entry_id,url,embedded,metadata,excerpt,retry_after) VALUES(?1,'https://example.com/fixture',1,?2,?3,9223372036854775807)").unwrap();
             for n in 0..100_000 {
                 let id = format!("synthetic-{n:06}");
                 let text = format!("Synthetic clipboard record {n} project bucket{}", n % 1000);
                 entry.execute(params![id, text]).unwrap();
                 index.execute(params![text, id]).unwrap();
-                if n % 5 == 0 {
+                if n % page_stride == 0 {
                     metadata
                         .execute(params![
                             id,
@@ -1712,14 +1770,20 @@ mod tests {
             ("metadata", "zinnia metadata"),
             ("body", "sample therapy"),
             ("body prefix", "sampl ther"),
+            ("image filter on page text", "sample therapy"),
             ("miss", "missingvalue"),
         ] {
             let mut times = Vec::new();
             for _ in 0..40 {
                 let start = std::time::Instant::now();
-                let hits = fixture.store.search(query, 80);
+                let image_filter = name == "image filter on page text";
+                let hits = if image_filter {
+                    fixture.store.filtered(query, 200, Some("image"))
+                } else {
+                    fixture.store.search(query, 80)
+                };
                 times.push(start.elapsed().as_micros());
-                if name == "miss" {
+                if name == "miss" || image_filter {
                     assert!(hits.is_empty());
                 } else {
                     assert_eq!(hits.len(), 80);
