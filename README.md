@@ -51,7 +51,7 @@ The screenshots below use the current larger layout and generated clips.
 
 ## Download and install
 
-**[Download Clipglass for Apple Silicon](https://github.com/moritzWa/clip/releases/download/v0.1.0/Clipglass-0.1.0-macos-arm64.zip)** · [All releases](https://github.com/moritzWa/clip/releases)
+**[Download Clipglass for Apple Silicon](https://github.com/moritzWa/clipglass/releases/download/v0.1.0/Clipglass-0.1.0-macos-arm64.zip)** · [All releases](https://github.com/moritzWa/clipglass/releases)
 
 Requires **macOS 26 or later** and an **Apple Silicon Mac** (M1 or newer).
 No Rust, developer tools, account or subscription is needed for the download.
@@ -92,7 +92,7 @@ URLs and titles stay in the local history; Clipglass does not fetch those pages.
 You need macOS 26 or later, Xcode Command Line Tools, Rust stable, and Python 3. The current build has been tested on Apple Silicon. Intel support has not been verified.
 
 ```sh
-git clone https://github.com/moritzWa/clip.git clipglass
+git clone https://github.com/moritzWa/clipglass.git clipglass
 cd clipglass
 cargo build --locked
 rustup component add rust-docs

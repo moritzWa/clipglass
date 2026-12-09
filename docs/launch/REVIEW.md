@@ -19,8 +19,8 @@ Zugangsdaten gehören nicht in das Launch-Paket.
 
 ## Veröffentlichung
 
-- Öffentliche Quellcode-URL: https://github.com/moritzWa/clip.
-- [Downloads und Prüfsummen](https://github.com/moritzWa/clip/releases).
+- Öffentliche Quellcode-URL: https://github.com/moritzWa/clipglass.
+- [Downloads und Prüfsummen](https://github.com/moritzWa/clipglass/releases).
 - Lizenz: MIT. Quellcode und Downloads sind für andere Nutzer bestimmt.
 - Die App-Downloads benötigen macOS 26+ und Apple Silicon. Ein Homebrew-Paket
   und automatische Updates sind nicht enthalten.

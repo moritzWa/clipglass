@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "Native macOS clipboard history with local search and screenshot OCR"
-repository = "https://github.com/moritzWa/clip"
+repository = "https://github.com/moritzWa/clipglass"
 
 [dependencies]
 block2 = "0.6.2"

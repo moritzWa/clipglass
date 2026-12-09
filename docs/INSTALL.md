@@ -2,7 +2,7 @@
 
 ## Download the app (recommended)
 
-Download the [signed, notarized Apple Silicon app](https://github.com/moritzWa/clip/releases/download/v0.1.0/Clipglass-0.1.0-macos-arm64.zip).
+Download the [signed, notarized Apple Silicon app](https://github.com/moritzWa/clipglass/releases/download/v0.1.0/Clipglass-0.1.0-macos-arm64.zip).
 Unzip it, drag Clipglass.app to Applications, and open it. Requires macOS 26+ and
 an M1-or-newer Mac. No developer tools are needed for this route.
 
@@ -41,7 +41,7 @@ python3 --version
 The GitHub repository is public. These commands build a development binary, not a release binary:
 
 ```sh
-git clone https://github.com/moritzWa/clip.git clipglass
+git clone https://github.com/moritzWa/clipglass.git clipglass
 cd clipglass
 cargo build --locked
 rustup component add rust-docs
