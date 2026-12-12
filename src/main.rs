@@ -4,6 +4,7 @@ mod app_icons;
 mod link_card;
 mod design;
 mod image_zoom;
+mod image_grid;
 mod links;
 mod ocr;
 mod paste;

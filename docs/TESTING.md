@@ -1,5 +1,33 @@
 # Testing
 
+## Native image grid
+
+The December 12 macOS 26 VM run used an isolated HOME and 243 generated PNG
+files, including portrait and landscape images. The real app rendered six
+columns and five rows, decoded thumbnails on its background worker, and received
+native keyboard, wheel and mouse events. Nothing used the user's clipboard.
+
+`scripts/image-grid-e2e.swift` verifies column-first navigation, page boundaries,
+the partial ninth page beyond 200 results, filename search, no-match clearing,
+Space preview, Escape return, direct Images shortcut, click selection and copy
+without a selection jump. Its `--paste` mode tests wheel paging and actual file
+and PNG pastes into `paste-receiver-qa`, checks unchanged PNG bytes, and verifies
+the next opening starts at the first image. `--doubleclick` tests mouse pasting.
+The VM had its own Accessibility grant; no host permissions or Karabiner rules
+were changed.
+
+Build `image-grid-qa` to seed a fresh, isolated history from `grid-001.png`
+through `grid-243.png`. Both QA programs require `CLIP_VM_TEST=1`. The native
+harness uses keycode 15 + Command for Images, matching the saved ADNW Cmd+period
+binding, and takes the app PID and fixture directory. Compile it with `swiftc`
+inside the VM. Run its normal mode once per fresh history, then its paste and
+double-click modes with the native receiver active and its log path as the last
+argument.
+
+Warm image queries in this fixture had p95 0.20 ms for 60 rows, 0.42 ms for 210,
+and 0.61 ms for all 243. These are database timings, not UI latency. Rendering
+uses only 30 buttons; its separate cache holds at most 90 thumbnails at 384 px.
+
 ## Unit checks
 
 ```sh

@@ -63,7 +63,7 @@ The visible app name is Clipglass. The bundle ID, `com.moritz.clip`, and storage
 ## Open history
 
 Fresh installations use **⌘⇧V** for history and **⌃⌘V** for images. The image
-shortcut toggles Images/All Types inside the panel. Existing installations retain
+shortcut opens Images directly with a thumbnail grid. Existing installations retain
 their old internal Command+Shift+physical W and Cmd+period bindings on migration.
 
 Use the clipboard icon in the menu bar → **Settings…**, or **⌘,** while Clipglass

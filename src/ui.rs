@@ -9,6 +9,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
+    NSAccessibility,
     NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
     NSBackingStoreType, NSButton, NSControlTextEditingDelegate, NSEvent, NSEventMask,
     NSGlassEffectView, NSImage, NSImageView, NSPasteboard, NSPasteboardTypeFileURL,
@@ -35,6 +36,14 @@ struct Ivars {
     rows: RefCell<Vec<Hit>>,
     recent: RefCell<Vec<Hit>>,
     thumbnails: RefCell<crate::thumbnails::Thumbnails>,
+    grid_images: RefCell<crate::thumbnails::Thumbnails>,
+    grid: RefCell<Option<Retained<NSView>>>,
+    grid_cells: RefCell<Vec<Retained<NSButton>>>,
+    grid_caption: RefCell<Option<Retained<NSTextField>>>,
+    grid_limit: Cell<usize>,
+    grid_navigation: Cell<bool>,
+    grid_scroll: Cell<f64>,
+    grid_scroll_at: Cell<Instant>,
     link_images: RefCell<crate::thumbnails::Thumbnails>,
     links: crate::links::Worker,
     browser_source: crate::browser_source::Worker,
@@ -172,7 +181,15 @@ define_class!(
         #[unsafe(method(showImages:))]
         fn images_action(&self, _: &AnyObject) {
             self.set_filter(3);
-            if !self.isVisible() { self.show_panel(); }
+            if !self.isKeyWindow() { self.show_panel(); }
+            self.focus_search();
+        }
+        #[unsafe(method(imageClicked:))]
+        fn image_clicked(&self, sender: &NSButton) {
+            self.select_row(sender.tag());
+            if NSApplication::sharedApplication(self.mtm()).currentEvent().is_some_and(|e| e.clickCount() == 2) {
+                self.paste_selected();
+            } else { self.focus_grid(); }
         }
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key(&self) -> bool { true }
@@ -182,8 +199,7 @@ define_class!(
 
         #[unsafe(method(filterChanged:))]
         fn filter_changed(&self, sender: &NSPopUpButton) {
-            self.ivars().filter_index.set(sender.indexOfSelectedItem());
-            self.refresh_results();
+            self.set_filter(sender.indexOfSelectedItem());
         }
         #[unsafe(method(zoomImageIn:))]
         fn zoom_in(&self, _: &AnyObject) { if let Some(zoom) = self.ivars().image_zoom.borrow().as_ref() { zoom.zoom_center(1.5); } }
@@ -240,6 +256,14 @@ impl ClipPanel {
             rows: RefCell::new(rows),
             recent: RefCell::new(recent),
             thumbnails: RefCell::new(crate::thumbnails::Thumbnails::new()),
+            grid_images: RefCell::new(crate::thumbnails::Thumbnails::with_size(384, 90)),
+            grid: RefCell::new(None),
+            grid_cells: RefCell::new(Vec::new()),
+            grid_caption: RefCell::new(None),
+            grid_limit: Cell::new(crate::image_grid::PAGE * 2),
+            grid_navigation: Cell::new(false),
+            grid_scroll: Cell::new(0.0),
+            grid_scroll_at: Cell::new(Instant::now()),
             link_images: RefCell::new(crate::thumbnails::Thumbnails::with_size(1000, 6)),
             links: crate::links::Worker::new(store::data_dir()),
             browser_source: crate::browser_source::Worker::new(),
@@ -507,6 +531,30 @@ impl ClipPanel {
         *self.ivars().meta.borrow_mut() = Some(meta);
         *self.ivars().list_scroll.borrow_mut() = Some(list_scroll);
         *self.ivars().text_scroll.borrow_mut() = Some(text_scroll);
+        let grid = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, 10.0, 10.0));
+        grid.setHidden(true);
+        let mut cells = Vec::new();
+        for _ in 0..crate::image_grid::PAGE {
+            let cell = NSButton::initWithFrame(NSButton::alloc(mtm), rect(0.0, 0.0, 10.0, 10.0));
+            cell.setTitle(ns_string!(""));
+            cell.setBordered(false);
+            cell.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageOnly);
+            cell.setImageScaling(objc2_app_kit::NSImageScaling::ScaleProportionallyUpOrDown);
+            cell.setFocusRingType(objc2_app_kit::NSFocusRingType::None);
+            unsafe {
+                cell.setTarget(Some(self));
+                cell.setAction(Some(objc2::sel!(imageClicked:)));
+            }
+            grid.addSubview(&cell);
+            cells.push(cell);
+        }
+        let caption = design::label("", 12.0, mtm);
+        caption.setTextColor(Some(&objc2_app_kit::NSColor::secondaryLabelColor()));
+        grid.addSubview(&caption);
+        content.addSubview(&grid);
+        *self.ivars().grid.borrow_mut() = Some(grid);
+        *self.ivars().grid_cells.borrow_mut() = cells;
+        *self.ivars().grid_caption.borrow_mut() = Some(caption);
         self.layout();
         self.select_row(0);
     }
@@ -516,6 +564,12 @@ impl ClipPanel {
         let w = bounds.size.width;
         let h = bounds.size.height;
         let expanded = self.ivars().previewing.get();
+        let grid_mode = self.is_image_grid() && !expanded;
+        if let Some(grid) = self.ivars().grid.borrow().as_ref() { grid.setHidden(!grid_mode); }
+        if grid_mode {
+            self.layout_grid(w, h);
+            return;
+        }
         let info_count = if self.ivars().has_origin.get() { 7usize } else { 5usize };
         let zooming_image = expanded && self.ivars().preview_kind.get() == 1;
         if let Some(zoom) = self.ivars().image_zoom.borrow().as_ref() {
@@ -664,9 +718,129 @@ impl ClipPanel {
         }
     }
 
+    fn is_image_grid(&self) -> bool { self.ivars().filter_index.get() == 3 }
+
+    fn selected_grid_row(&self) -> usize {
+        self.ivars().table.borrow().as_ref().map(|t| t.selectedRow().max(0) as usize).unwrap_or(0)
+    }
+
+    fn layout_grid(&self, w: f64, h: f64) {
+        if let Some(search) = self.ivars().search.borrow().as_ref() {
+            search.setHidden(false);
+            search.setFrame(rect(16.0, h - 44.0, w - 158.0, 28.0));
+        }
+        if let Some(filter) = self.ivars().filter.borrow().as_ref() {
+            filter.setHidden(false);
+            filter.setFrame(rect(w - 130.0, h - 43.0, 114.0, 28.0));
+        }
+        for view in [self.ivars().list_scroll.borrow().as_deref().map(|v| &**v), self.ivars().text_scroll.borrow().as_deref().map(|v| &**v)] {
+            if let Some(view) = view { view.setHidden(true); }
+        }
+        if let Some(v) = self.ivars().divider.borrow().as_ref() { v.setHidden(true); }
+        if let Some(v) = self.ivars().image.borrow().as_ref() { v.setHidden(true); }
+        if let Some(v) = self.ivars().image_zoom.borrow().as_ref() { v.setHidden(true); }
+        if let Some(v) = self.ivars().document.borrow().as_ref() { v.setHidden(true); }
+        if let Some(v) = self.ivars().link_card.borrow().as_ref() { v.view.setHidden(true); }
+        if let Some(v) = self.ivars().video.borrow().as_ref() { v.pause(); v.setHidden(true); }
+        if let Some(v) = self.ivars().meta.borrow().as_ref() { v.setHidden(true); }
+        if let Some(v) = self.ivars().preview_title.borrow().as_ref() { v.setHidden(true); }
+        if let Some(v) = self.ivars().zoom_status.borrow().as_ref() { v.setHidden(true); }
+        for v in self.ivars().zoom_buttons.borrow().iter() { v.setHidden(true); }
+        for (v, _, _) in self.ivars().info.borrow().iter() { v.setHidden(true); }
+        let height = (h - design::HEADER - 24.0).max(60.0);
+        let width = (w - 32.0).max(60.0);
+        if let Some(grid) = self.ivars().grid.borrow().as_ref() { grid.setFrame(rect(16.0, 12.0, width, height)); }
+        let cell_w = (width - 5.0 * 8.0) / crate::image_grid::COLUMNS as f64;
+        let cell_h = (height - 24.0 - 4.0 * 8.0) / crate::image_grid::ROWS as f64;
+        for (slot, cell) in self.ivars().grid_cells.borrow().iter().enumerate() {
+            let (column, row) = crate::image_grid::position(slot);
+            cell.setFrame(rect(column as f64 * (cell_w + 8.0), height - (row + 1) as f64 * cell_h - row as f64 * 8.0, cell_w, cell_h));
+        }
+        if let Some(caption) = self.ivars().grid_caption.borrow().as_ref() { caption.setFrame(rect(0.0, 0.0, width, 18.0)); }
+        self.render_grid();
+    }
+
+    fn render_grid(&self) {
+        use crate::image_grid::{PAGE, page_start};
+        let selected = self.selected_grid_row();
+        let start = page_start(selected);
+        let rows = self.ivars().rows.borrow();
+        let marked = self.ivars().marked.borrow();
+        let store = self.ivars().store.borrow();
+        let mut images = self.ivars().grid_images.borrow_mut();
+        for (slot, cell) in self.ivars().grid_cells.borrow().iter().enumerate() {
+            let index = start + slot;
+            let Some(hit) = rows.get(index) else { cell.setHidden(true); cell.setImage(None); continue; };
+            cell.setHidden(false);
+            cell.setTag(index as isize);
+            let thumbnail = store.thumbnail_path(&hit.id).and_then(|p| images.get(&p));
+            cell.setImage(thumbnail.as_deref());
+            // Keep missing/deleted images selectable with a clear placeholder.
+            if thumbnail.is_none() { cell.setImage(design::symbol("photo").as_deref()); }
+            cell.setToolTip(Some(&NSString::from_str(&hit.title)));
+            cell.setAccessibilityLabel(Some(&NSString::from_str(&format!("Image {}: {}", index + 1, hit.title))));
+            let active = selected == index;
+            cell.setAccessibilityHelp(Some(if active { ns_string!("Selected image") } else { ns_string!("Return pastes this image") }));
+            let color = if active { objc2_app_kit::NSColor::controlAccentColor().colorWithAlphaComponent(0.16) }
+                else { objc2_app_kit::NSColor::labelColor().colorWithAlphaComponent(0.035) };
+            // Panel radius 26 minus the 16-point inset gives tile radius 10.
+            design::rounded(cell, design::RADIUS - 16.0, &color);
+            if let Some(layer) = cell.layer() {
+                layer.setBorderWidth(if active || marked.contains(&hit.id) { 2.0 } else { 0.0 });
+                let border = if marked.contains(&hit.id) { objc2_app_kit::NSColor::systemGreenColor() } else { objc2_app_kit::NSColor::controlAccentColor() };
+                layer.setBorderColor(Some(&border.CGColor()));
+            }
+        }
+        if let Some(caption) = self.ivars().grid_caption.borrow().as_ref() {
+            let text = if rows.is_empty() { "No images match".to_string() } else {
+                format!("{}–{}    ↓ next image · ← → columns · scroll for more · Space preview · Return paste", start + 1, (start + PAGE).min(rows.len()))
+            };
+            caption.setStringValue(&NSString::from_str(&text));
+        }
+    }
+
+    fn ensure_grid_row(&self, index: usize) {
+        let count = self.ivars().rows.borrow().len();
+        if index >= count && count >= self.ivars().grid_limit.get() {
+            self.ivars().grid_limit.set(index + crate::image_grid::PAGE + 1);
+            self.reload_results(true);
+        }
+    }
+
+    fn focus_grid(&self) {
+        self.ivars().grid_navigation.set(true);
+        // The list is hidden in grid mode, so it cannot own the field editor.
+        self.makeFirstResponder(None);
+    }
+
+    fn move_grid_page(&self, next: bool) {
+        let start = crate::image_grid::page_start(self.selected_grid_row());
+        let target = if next { start + crate::image_grid::PAGE } else { start.saturating_sub(crate::image_grid::PAGE) };
+        self.ensure_grid_row(target);
+        if target < self.ivars().rows.borrow().len() { self.select_row(target as isize); }
+        self.focus_grid();
+    }
+
+    fn handle_grid_scroll(&self, event: &NSEvent) -> bool {
+        if !self.isVisible() || !self.is_image_grid() || self.ivars().previewing.get() { return false; }
+        let y = event.locationInWindow().y;
+        if y > self.contentView().expect("content").bounds().size.height - design::HEADER { return false; }
+        if !event.momentumPhase().is_empty() { return true; }
+        if self.ivars().grid_scroll_at.get().elapsed() < Duration::from_millis(220) { return true; }
+        let delta = event.scrollingDeltaY() * if event.hasPreciseScrollingDeltas() { 1.0 } else { 40.0 };
+        let accumulated = self.ivars().grid_scroll.get() + delta;
+        if accumulated.abs() >= 40.0 {
+            self.ivars().grid_scroll.set(0.0);
+            self.ivars().grid_scroll_at.set(Instant::now());
+            self.move_grid_page(accumulated < 0.0);
+        } else { self.ivars().grid_scroll.set(accumulated); }
+        true
+    }
+
     fn show_panel(&self) {
         self.cancel_paste();
         self.ivars().previewing.set(false);
+        self.refresh_results();
         if let Some(app) = NSWorkspace::sharedWorkspace()
             .frontmostApplication()
             .filter(|app| {
@@ -750,17 +924,11 @@ impl ClipPanel {
             }
             if event.state == HotKeyState::Pressed {
                 if event.id == images {
-                    let index = if self.isVisible() && self.ivars().filter_index.get() == 3 {
-                        0
-                    } else {
-                        3
-                    };
-                    self.set_filter(index);
-                    if !self.isVisible() {
+                    self.set_filter(3);
+                    if !self.isKeyWindow() {
                         self.show_panel();
-                    } else if self.ivars().previewing.get() {
-                        self.focus_search();
                     }
+                    self.focus_search();
                     continue;
                 }
                 if event.id != history {
@@ -777,6 +945,9 @@ impl ClipPanel {
     }
 
     fn set_filter(&self, index: isize) {
+        self.ivars().grid_navigation.set(false);
+        self.ivars().grid_limit.set(crate::image_grid::PAGE * 2);
+        self.ivars().grid_scroll.set(0.0);
         self.ivars().filter_index.set(index);
         if let Some(filter) = self.ivars().filter.borrow().as_ref() {
             filter.selectItemAtIndex(index);
@@ -842,7 +1013,7 @@ impl ClipPanel {
             _ => None,
         };
         let hits = if kind.is_some() {
-            self.ivars().store.borrow().filtered(&text, 200, kind)
+            self.ivars().store.borrow().filtered(&text, if self.is_image_grid() { self.ivars().grid_limit.get() } else { 200 }, kind)
         } else if text.trim().is_empty() {
             self.ivars().recent.borrow().clone()
         } else {
@@ -854,6 +1025,7 @@ impl ClipPanel {
             table.reloadData();
         }
         self.select_row(row);
+        self.layout();
         if keep {
             if let (Some(origin), Some(scroll)) = (origin, self.ivars().list_scroll.borrow().as_ref()) {
                 scroll.contentView().scrollToPoint(origin); scroll.reflectScrolledClipView(&scroll.contentView());
@@ -874,8 +1046,7 @@ impl ClipPanel {
         if updated {
             self.show_selected();
             if !self.ivars().query.borrow().is_empty() {
-                self.ivars().query.borrow_mut().clear();
-                self.poll_query();
+                self.reload_results(true);
             }
         }
         let now = Instant::now();
@@ -926,6 +1097,8 @@ impl ClipPanel {
     }
 
     fn poll_thumbnails(&self) {
+        let grid_changed = self.ivars().grid_images.borrow_mut().poll();
+        if grid_changed && self.isVisible() && self.is_image_grid() && !self.ivars().previewing.get() { self.render_grid(); }
         let changed = self.ivars().thumbnails.borrow_mut().poll() | self.ivars().app_icons.borrow_mut().poll();
         let hero_changed = self.ivars().link_images.borrow_mut().poll();
         if hero_changed && self.isVisible() && self.ivars().preview_kind.get() == 4 { self.show_selected(); }
@@ -935,6 +1108,7 @@ impl ClipPanel {
     }
 
     fn refresh_thumbnail_rows(&self) {
+        if self.is_image_grid() && !self.ivars().previewing.get() { self.render_grid(); return; }
         let Some(table) = self.ivars().table.borrow().clone() else {
             return;
         };
@@ -967,6 +1141,7 @@ impl ClipPanel {
     }
 
     fn show_selected(&self) {
+        if self.is_image_grid() && !self.ivars().previewing.get() { self.render_grid(); return; }
         let row = self
             .ivars()
             .table
@@ -1114,6 +1289,7 @@ impl ClipPanel {
             .map(|t| t.selectedRow())
             .unwrap_or(0);
         let next = (current + delta).max(0);
+        if self.is_image_grid() { self.ensure_grid_row(next as usize); }
         self.select_row(next);
     }
 
@@ -1129,6 +1305,7 @@ impl ClipPanel {
             }
         }
         self.ivars().previewing.set(true);
+        if self.is_image_grid() { self.show_selected(); }
         if let (Some(zoom), Some(image), Some(large_image)) = (
             self.ivars().image_zoom.borrow().as_ref(),
             self.ivars().image.borrow().as_ref(),
@@ -1155,15 +1332,19 @@ impl ClipPanel {
     }
 
     fn focus_search(&self) {
+        self.ivars().grid_navigation.set(false);
         self.ivars().previewing.set(false);
         self.resize_for_preview(false);
         self.layout();
+        self.makeKeyAndOrderFront(None);
+        NSApplication::sharedApplication(self.mtm()).activate();
         if let Some(search) = self.ivars().search.borrow().as_ref() {
             self.makeFirstResponder(Some(search));
         }
     }
 
     fn list_is_focused(&self) -> bool {
+        if self.is_image_grid() { return self.ivars().grid_navigation.get(); }
         self.ivars().table.borrow().as_ref().is_some_and(|table| {
             self.firstResponder().is_some_and(|responder| {
                 Retained::as_ptr(&responder).cast::<AnyObject>()
@@ -1198,6 +1379,7 @@ impl ClipPanel {
     }
 
     fn reload_marks(&self) {
+        if self.is_image_grid() && !self.ivars().previewing.get() { self.render_grid(); return; }
         if let Some(table) = self.ivars().table.borrow().as_ref() {
             let row = table.selectedRow();
             table.reloadData();
@@ -1475,7 +1657,9 @@ impl ClipPanel {
         {
             let recent = self.ivars().store.borrow().recent(200);
             *self.ivars().recent.borrow_mut() = recent;
-            self.refresh_results();
+            // A new clipboard item must not steal a selection mid-browse.
+            // show_panel refreshes from the store on the next open.
+            if !self.isVisible() { self.refresh_results(); }
         }
     }
 
@@ -1488,6 +1672,22 @@ impl ClipPanel {
                 | objc2_app_kit::NSEventModifierFlags::Control
                 | objc2_app_kit::NSEventModifierFlags::Option,
         );
+        if plain && self.is_image_grid() && !self.ivars().previewing.get() {
+            match event.keyCode() {
+                123 | 124 => {
+                    let current = self.selected_grid_row();
+                    let right = event.keyCode() == 124;
+                    if right { self.ensure_grid_row(current + crate::image_grid::ROWS); }
+                    let next = crate::image_grid::horizontal(current, right, self.ivars().rows.borrow().len());
+                    self.select_row(next as isize);
+                    self.focus_grid();
+                    return true;
+                }
+                116 | 121 => { self.move_grid_page(event.keyCode() == 121); return true; }
+                49 if self.list_is_focused() => { self.focus_preview(); return true; }
+                _ => (),
+            }
+        }
         if plain && !self.ivars().previewing.get() && self.list_is_focused() {
             if let Some(chars) = event.charactersIgnoringModifiers() {
                 let chars = chars.to_string();
@@ -1543,6 +1743,7 @@ impl ClipPanel {
                     return false;
                 }
                 self.move_selection(1);
+                if self.is_image_grid() { self.focus_grid(); return true; }
                 if let Some(table) = self.ivars().table.borrow().as_ref() {
                     self.makeFirstResponder(Some(table));
                 }
@@ -1553,6 +1754,7 @@ impl ClipPanel {
                     return false;
                 }
                 self.move_selection(-1);
+                if self.is_image_grid() { self.focus_grid(); return true; }
                 if let Some(table) = self.ivars().table.borrow().as_ref() {
                     self.makeFirstResponder(Some(table));
                 }
@@ -1727,6 +1929,9 @@ pub fn run() {
     let panel_for_keys = panel.clone();
     let block = RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| -> *mut NSEvent {
         let event_ref = unsafe { event.as_ref() };
+        if event_ref.r#type() == objc2_app_kit::NSEventType::ScrollWheel {
+            return if panel_for_keys.handle_grid_scroll(event_ref) { std::ptr::null_mut() } else { event.as_ptr() };
+        }
         let settings = panel_for_keys.ivars().settings.borrow().clone();
         if settings
             .as_ref()
@@ -1747,7 +1952,7 @@ pub fn run() {
     let block: &'static RcBlock<dyn Fn(std::ptr::NonNull<NSEvent>) -> *mut NSEvent> =
         Box::leak(Box::new(block));
     unsafe {
-        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, block);
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown | NSEventMask::ScrollWheel, block);
     }
 
     unsafe {

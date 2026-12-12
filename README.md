@@ -108,7 +108,7 @@ Read the [installation and troubleshooting guide](docs/INSTALL.md) for prerequis
 ## Keyboard controls
 
 Fresh installations use **⌘⇧V** for clipboard history and **⌃⌘V** for images.
-The image shortcut toggles Images/All Types while the panel is open, keeping your
+The image shortcut opens Images directly and focuses search, keeping an open
 query. The normal history shortcut reopens All Types. Global shortcuts can
 replace app-specific actions, such as plain-text paste, so choose combinations
 that suit your workflow.
@@ -142,6 +142,14 @@ X still types normally in the search field. Press Left or click the search field
 
 Closing the panel clears the search, so reopening starts with recent clips.
 Returning from a large preview keeps the current query.
+
+Images uses a six-column, five-row thumbnail grid. Down moves down each column,
+then to the top of the next; past the last tile it advances to the next page.
+Left/Right move between columns. Scroll or Page Up/Down to change pages, including
+older images beyond the initial results. Space opens the selected image's full
+preview, Escape returns to the grid, and Return pastes. Click to select or
+double-click to paste. Type to search OCR and filenames. A new copy does not
+move your selection while browsing; reopening refreshes the grid at the start.
 
 Marked clips stay selected across searches and filters. Adjacent text and link clips are joined with a newline. Images and files are pasted as separate native payloads. Switching apps, changing the clipboard, or reopening Clipglass cancels the remaining media queue.
 
