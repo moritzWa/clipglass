@@ -52,6 +52,7 @@ struct Ivars {
     app_icons: RefCell<crate::app_icons::AppIcons>,
     marked: RefCell<HashSet<String>>,
     paste_queue: RefCell<VecDeque<store::Preview>>,
+    current_paste_ids: RefCell<Vec<String>>,
     paste_timer: RefCell<Option<Retained<NSTimer>>>,
     pasting: Cell<bool>,
     query: RefCell<String>,
@@ -272,6 +273,7 @@ impl ClipPanel {
             app_icons: RefCell::new(crate::app_icons::AppIcons::new(store::data_dir().join("link-cache"))),
             marked: RefCell::new(HashSet::new()),
             paste_queue: RefCell::new(VecDeque::new()),
+            current_paste_ids: RefCell::new(Vec::new()),
             paste_timer: RefCell::new(None),
             pasting: Cell::new(false),
             query: RefCell::new(String::new()),
@@ -793,9 +795,11 @@ impl ClipPanel {
         }
         if let Some(caption) = self.ivars().grid_caption.borrow().as_ref() {
             let text = if rows.is_empty() { "No images match".to_string() } else {
-                format!("{}–{}    ↓ next image · ← → columns · scroll for more · Space preview · Return paste", start + 1, (start + PAGE).min(rows.len()))
+                let hit = &rows[selected.min(rows.len() - 1)];
+                format!("{}–{}    {}", start + 1, (start + PAGE).min(rows.len()), crate::image_grid::details(&hit.title, &hit.source, store.thumbnail_path(&hit.id).is_none()))
             };
             caption.setStringValue(&NSString::from_str(&text));
+            caption.setToolTip(Some(&NSString::from_str(&text)));
         }
     }
 
@@ -934,11 +938,12 @@ impl ClipPanel {
                 if event.id != history {
                     continue;
                 }
-                if self.isVisible() {
+                if self.isVisible() && self.ivars().filter_index.get() == 0 {
                     self.hide_panel();
                 } else {
                     self.set_filter(0);
-                    self.show_panel();
+                    if !self.isKeyWindow() { self.show_panel(); }
+                    self.focus_search();
                 }
             }
         }
@@ -1516,6 +1521,7 @@ impl ClipPanel {
             }
         }
         self.ivars().ignore_change.set(pb.changeCount());
+        *self.ivars().current_paste_ids.borrow_mut() = preview.entry_ids.clone();
         true
     }
 
@@ -1533,6 +1539,7 @@ impl ClipPanel {
 
     fn cancel_paste(&self) {
         self.ivars().pasting.set(false);
+        self.ivars().current_paste_ids.borrow_mut().clear();
         self.ivars().paste_queue.borrow_mut().clear();
         if let Some(timer) = self.ivars().paste_timer.borrow_mut().take() {
             timer.invalidate();
@@ -1557,7 +1564,12 @@ impl ClipPanel {
             self.cancel_paste();
             return;
         }
-        paste::post_paste();
+        if paste::post_paste() {
+            if let Err(error) = self.ivars().store.borrow().record_paste(&self.ivars().current_paste_ids.borrow()) {
+                eprintln!("clip: could not update paste recency: {error}");
+            }
+            *self.ivars().recent.borrow_mut() = self.ivars().store.borrow().recent(200);
+        }
         if self.ivars().paste_queue.borrow().is_empty() {
             self.cancel_paste();
         } else {

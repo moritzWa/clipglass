@@ -18,6 +18,7 @@ pub struct Hit {
 }
 
 pub struct Preview {
+    pub entry_ids: Vec<String>,
     pub text: String,
     pub image_path: Option<PathBuf>,
     pub file_path: Option<PathBuf>,
@@ -46,7 +47,7 @@ pub fn data_dir() -> PathBuf {
 impl Store {
     pub fn thumbnail_path(&self, id: &str) -> Option<PathBuf> {
         let mut statement = self.conn.prepare(
-            "SELECT kind, file_path FROM parts WHERE entry_id=?1 AND kind IN ('image', 'file') AND file_path IS NOT NULL AND file_path<>'' ORDER BY CASE kind WHEN 'image' THEN 0 ELSE 1 END, rowid",
+            "SELECT kind, file_path FROM parts WHERE entry_id=?1 AND kind IN ('image', 'file', 'file_snapshot') AND file_path IS NOT NULL AND file_path<>'' ORDER BY CASE kind WHEN 'image' THEN 0 WHEN 'file' THEN 1 ELSE 2 END, rowid",
         ).ok()?;
         let parts = statement
             .query_map([id], |row| {
@@ -55,13 +56,13 @@ impl Store {
             .ok()?;
         parts.filter_map(Result::ok).find_map(|(kind, path)| {
             if kind == "image" {
-                return Some(recovered_asset_path(&path));
+                return Some(recovered_asset_path(&path)).filter(|p| p.is_file());
             }
-            let path = PathBuf::from(path);
+            let path = recovered_file_path(Path::new(&path));
             let extension = path.extension()?.to_str()?.to_ascii_lowercase();
             IMAGE_EXTENSIONS
                 .contains(&extension.as_str())
-                .then_some(path)
+                .then_some(path).filter(|p| p.is_file())
         })
     }
 
@@ -398,11 +399,15 @@ impl Store {
         let image_path = parts
             .iter()
             .find(|p| p.0 == "image" && !p.2.is_empty())
-            .map(|p| recovered_asset_path(&p.2));
+            .map(|p| recovered_asset_path(&p.2)).filter(|p| p.is_file());
         let file_path = parts
             .iter()
             .find(|p| p.0 == "file" && !p.2.is_empty())
-            .map(|p| PathBuf::from(&p.2));
+            .map(|p| recovered_file_path(Path::new(&p.2)));
+        let file_path = if file_path.as_ref().is_some_and(|p| p.is_file()) { file_path } else {
+            parts.iter().find(|p| p.0 == "file_snapshot" && Path::new(&p.2).is_file())
+                .map(|p| PathBuf::from(&p.2)).or(file_path)
+        };
         let bytes = image_path
             .as_ref()
             .or(file_path.as_ref())
@@ -418,6 +423,7 @@ impl Store {
             "text"
         };
         Some(Preview {
+            entry_ids: vec![id.to_string()],
             text,
             image_path,
             file_path,
@@ -605,16 +611,29 @@ impl Store {
             return false;
         }
         let hash = hex_hash(path.to_string_lossy().as_bytes());
-        if self.bump_hash(&hash) {
-            return false;
-        }
-        let id = new_id();
-        let now = now_rfc3339();
         let title = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("file")
             .to_string();
+        // File-only clipboard payloads can refer to disappearing app drafts.
+        // Preserve image bytes while retaining the original filename and file paste type.
+        let snapshot = if path.extension().and_then(|s| s.to_str()).is_some_and(|ext| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+            && path.metadata().is_ok_and(|m| m.len() <= 40_000_000) {
+            std::fs::read(path).ok().and_then(|bytes| {
+                let directory = self.files.join(hex_hash(&bytes));
+                let backup = directory.join(&title);
+                if std::fs::create_dir_all(&directory).is_ok() && (backup.exists() || std::fs::write(&backup, &bytes).is_ok()) { Some(backup) } else { None }
+            })
+        } else { None };
+        if self.bump_hash(&hash) {
+            if let Some(snapshot) = snapshot.as_ref() {
+                let _ = self.conn.execute("INSERT OR REPLACE INTO parts (id, entry_id, kind, mime, text, file_path) SELECT id || ':backup', id, 'file_snapshot', '', '', ?1 FROM entries WHERE content_hash=?2 ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 1", params![snapshot.display().to_string(), hash]);
+            }
+            return false;
+        }
+        let id = new_id();
+        let now = now_rfc3339();
         let Ok(tx) = self.conn.transaction() else {
             return false;
         };
@@ -632,10 +651,26 @@ impl Store {
                 "INSERT INTO parts_fts (text, entry_id) VALUES (?1, ?2)",
                 params![title, id],
             )?;
+            if let Some(snapshot) = snapshot.as_ref() {
+                tx.execute("INSERT INTO parts (id, entry_id, kind, mime, text, file_path) VALUES (?1, ?2, 'file_snapshot', '', '', ?3)",
+                    params![format!("{id}:backup"), id, snapshot.display().to_string()])?;
+            }
             refresh_search_entry(&tx, &id)?;
             Ok(())
         })();
         result.is_ok() && tx.commit().is_ok()
+    }
+
+    /// Reusing history changes recency, not the original copy time or copy count.
+    pub fn record_paste(&self, ids: &[String]) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for id in ids {
+            if tx.execute("UPDATE entries SET updated_at=?1 WHERE id=?2", params![now_rfc3339(), id])? == 0 { continue; }
+            tx.execute("DELETE FROM entry_search WHERE rowid=(SELECT seq FROM entry_search_map WHERE entry_id=?1)", [id])?;
+            tx.execute("DELETE FROM entry_search_map WHERE entry_id=?1", [id])?;
+            refresh_search_entry(&tx, id)?;
+        }
+        tx.commit()
     }
 
     fn bump_hash(&self, hash: &str) -> bool {
@@ -902,18 +937,19 @@ fn hex_hash(bytes: &[u8]) -> String {
 }
 
 fn now_rfc3339() -> String {
-    let secs = SystemTime::now()
+    let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .unwrap_or_default();
+    let secs = elapsed.as_secs();
     let days = (secs / 86_400) as i64;
     let tod = secs % 86_400;
     let (y, m, d) = civil_from_days(days);
     format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:09}Z",
         tod / 3600,
         (tod / 60) % 60,
-        tod % 60
+        tod % 60,
+        elapsed.subsec_nanos()
     )
 }
 
@@ -959,6 +995,29 @@ fn recovered_asset_path(raw: &str) -> PathBuf {
     path
 }
 
+fn recovered_file_path(path: &Path) -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    recover_screenshot(path, &home)
+}
+
+fn recover_screenshot(path: &Path, home: &Path) -> PathBuf {
+    if path.is_file() { return path.to_path_buf(); }
+    // Historical app draft URLs can disappear while the original CleanShot
+    // screenshot remains. Only recover exact timestamped names from known apps.
+    let temporary = path.starts_with(home.join("Library/Application Support/BeeperTexts/draft_attachments"))
+        || path.starts_with(home.join("Library/Application Support/CleanShot/media"));
+    if temporary {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let bytes = name.as_bytes();
+            let timestamped = bytes.len() > 19 && bytes.get(4) == Some(&b'-') && bytes.get(7) == Some(&b'-') && bytes.get(10) == Some(&b'_')
+                && bytes[..19].iter().enumerate().all(|(i, c)| match i { 4 | 7 | 13 | 16 => *c == b'-', 10 => *c == b'_', _ => c.is_ascii_digit() });
+            let candidate = home.join("Shots").join(name);
+            if timestamped && candidate.is_file() { return candidate; }
+        }
+    }
+    path.to_path_buf()
+}
+
 pub fn format_when(raw: &str) -> String {
     if raw.len() >= 16 && raw.as_bytes().get(10) == Some(&b'T') {
         return format!("{} {}", &raw[0..10], &raw[11..16]);
@@ -969,6 +1028,67 @@ pub fn format_when(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasting_moves_the_original_entry_to_front_without_recopying() {
+        let mut f = Fixture::new();
+        f.store.insert_image(b"older image bytes", "png", Some("Beeper"));
+        let old = f.store.recent(1)[0].id.clone();
+        f.store.insert_image(b"newer image bytes", "png", Some("Chrome"));
+        let new = f.store.recent(1)[0].id.clone();
+        let original = f.store.preview(&old).unwrap();
+        f.store.record_paste(&original.entry_ids).unwrap();
+        assert_eq!(f.store.recent(2).iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), [old.as_str(), new.as_str()]);
+        assert_eq!(f.store.filtered("", 2, Some("image"))[0].id, old);
+        let after = f.store.preview(&old).unwrap();
+        assert_eq!(after.created_at, original.created_at);
+        assert_eq!(after.source, "Beeper");
+        assert_eq!(after.image_path, original.image_path);
+        let copies: i64 = f.store.conn.query_row("SELECT copy_count FROM entries WHERE id=?1", [&old], |r| r.get(0)).unwrap();
+        assert_eq!(copies, 1);
+        let reopened = Store::open_in(&f.dir).unwrap();
+        assert_eq!(reopened.recent(1)[0].id, old);
+        assert_eq!(reopened.recent(10).len(), 2);
+    }
+
+    #[test]
+    fn image_file_bytes_survive_temporary_attachment_deletion() {
+        let mut f = Fixture::new();
+        let path = f.dir.join("draft.png");
+        std::fs::write(&path, b"preserve these exact file bytes").unwrap();
+        f.store.insert_file(&path, Some("Beeper"));
+        let id = f.store.recent(1)[0].id.clone();
+        std::fs::remove_file(&path).unwrap();
+        let backup = f.store.thumbnail_path(&id).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), b"preserve these exact file bytes");
+        assert_eq!(backup.file_name().unwrap(), "draft.png");
+        let preview = f.store.preview(&id).unwrap();
+        assert_eq!(preview.file_path, Some(backup));
+        assert_eq!(preview.kind, "file");
+        assert!(preview.image_path.is_none());
+        assert_eq!(preview.source, "Beeper");
+        std::fs::write(&path, b"updated copy").unwrap();
+        f.store.insert_file(&path, Some("Beeper"));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(std::fs::read(f.store.thumbnail_path(&id).unwrap()).unwrap(), b"updated copy");
+    }
+
+    #[test]
+    fn old_beeper_draft_recovers_exact_timestamped_screenshot_only() {
+        let f = Fixture::new();
+        let home = &f.dir;
+        std::fs::create_dir(home.join("Shots")).unwrap();
+        let name = "2026-12-12_16-48-06.png";
+        let original = home.join("Shots").join(name);
+        std::fs::write(&original, b"original screenshot").unwrap();
+        let draft = home.join("Library/Application Support/BeeperTexts/draft_attachments/unique").join(name);
+        assert_eq!(recover_screenshot(&draft, home), original);
+        let unrelated = home.join("Downloads").join(name);
+        assert_eq!(recover_screenshot(&unrelated, home), unrelated);
+        let other = home.join("Library/Application Support/BeeperTexts/draft_attachments/unique/photo.png");
+        std::fs::write(home.join("Shots/photo.png"), b"unrelated photo").unwrap();
+        assert_eq!(recover_screenshot(&other, home), other);
+    }
 
     #[test]
     fn phrase_and_hyphen_searches_rank_original_above_ocr_and_loose_matches() {

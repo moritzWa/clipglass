@@ -3,6 +3,14 @@ pub const COLUMNS: usize = 6;
 pub const ROWS: usize = 5;
 pub const PAGE: usize = COLUMNS * ROWS;
 
+pub fn details(title: &str, source: &str, unavailable: bool) -> String {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stem = std::path::Path::new(&title).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let name = if title.is_empty() || (stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit())) { "Image" } else { &title };
+    let app = if source.trim().is_empty() { "Unknown app" } else { source };
+    format!("{name} · {app}{}", if unavailable { " · Image unavailable" } else { "" })
+}
+
 pub fn page_start(selected: usize) -> usize {
     selected / PAGE * PAGE
 }
@@ -22,6 +30,12 @@ pub fn horizontal(selected: usize, right: bool, count: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn footer_shows_image_name_and_app_without_shortcut_hints() {
+        assert_eq!(details("photo.png", "Beeper", false), "photo.png · Beeper");
+        assert_eq!(details(&format!("{}.png", "a".repeat(64)), "Chrome", false), "Image · Chrome");
+        assert_eq!(details("photo.png", "", true), "photo.png · Unknown app · Image unavailable");
+    }
     #[test]
     fn down_fills_columns_then_advances_pages() {
         assert_eq!(position(0), (0, 0));

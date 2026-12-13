@@ -2,6 +2,20 @@
 
 ## Native image grid
 
+The December 13 follow-up passed native VM checks for filename/app footer text,
+Images-to-All and All-to-Images shortcuts with the query preserved, and promoting
+an actually pasted image to the front without duplicating it. Unit checks cover
+original source/copy-date retention, unchanged copy count, immediate recency and
+persistence after reopening the database. Use the harness's `--refinements` mode
+with the native receiver and a fresh paste log.
+
+The affected Beeper screenshot was also tested in the VM. `image-recovery-qa`
+uses its real PNG bytes in a private fixture: one legacy draft path resolves to
+the exact timestamped file in Shots, and a new file-only copy retains its bytes
+after deleting the source. Both paths decode through ImageIO. The harness's
+`--recovery` mode then renders both entries, pastes each to the native receiver,
+and verifies recency promotion. No private screenshot is checked into the repo.
+
 The December 12 macOS 26 VM run used an isolated HOME and 243 generated PNG
 files, including portrait and landscape images. The real app rendered six
 columns and five rows, decoded thumbnails on its background worker, and received

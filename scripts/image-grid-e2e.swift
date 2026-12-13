@@ -45,13 +45,85 @@ func text(_ value: String) {
 }
 func openImages() { key(15, .maskCommand) }
 func expect(_ number: Int) { wait("selected image " + String(number)) { selected().hasPrefix("Image " + String(number) + ":") } }
+func activateReceiver() {
+    guard let target = NSWorkspace.shared.runningApplications.first(where: { $0.executableURL?.lastPathComponent == "receiver" }),
+          let window = (attr(AXUIElementCreateApplication(target.processIdentifier), "AXWindows") as? [AXUIElement])?.first else { return }
+    AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+    var point = CGPoint.zero
+    var size = CGSize.zero
+    AXValueGetValue(attr(window, "AXPosition") as! AXValue, .cgPoint, &point)
+    AXValueGetValue(attr(window, "AXSize") as! AXValue, .cgSize, &size)
+    point.x += size.width / 2; point.y += size.height / 2
+    for kind in [CGEventType.leftMouseDown, .leftMouseUp] {
+        let e = CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: point, mouseButton: .left)!
+        e.flags = []
+        e.post(tap: .cghidEventTap)
+    }
+    Thread.sleep(forTimeInterval: 0.1)
+}
+
+if CommandLine.arguments.contains("--recovery") {
+    let log = CommandLine.arguments.last!
+    activateReceiver()
+    wait("native recovery paste receiver active") { NSWorkspace.shared.frontmostApplication?.executableURL?.lastPathComponent == "receiver" }
+    openImages()
+    wait("both recovered images appear in grid") { images().count == 2 }
+    text("2026-12-12_16-48-06")
+    wait("historical recovered screenshot has name and Beeper attribution") {
+        images().count == 1 && nodes(app).contains { (attr($0, "AXValue") as? String)?.contains("2026-12-12_16-48-06.png · Beeper") == true }
+    }
+    key(36)
+    wait("recovered historical screenshot pastes from Shots, not the dead draft") {
+        (try? String(contentsOfFile: log, encoding: .utf8).contains("/Shots/2026-12-12_16-48-06.png")) == true
+    }
+    openImages()
+    wait("historical recovered image is now first") { selected().hasPrefix("Image 1:") && selected().contains("2026-12-12_16-48-06.png") }
+    key(125); expect(2)
+    key(36)
+    wait("deleted new attachment pastes its retained original filename") {
+        (try? String(contentsOfFile: log, encoding: .utf8).contains("volatile.png")) == true
+    }
+    openImages()
+    wait("retained image becomes first without a duplicate") { images().count == 2 && selected().hasPrefix("Image 1: volatile.png") }
+    print("PASS: real affected screenshot recovery, retained draft and native paste promotion")
+    exit(0)
+}
+
+if CommandLine.arguments.contains("--refinements") {
+    let log = CommandLine.arguments.last!
+    func records() -> Int { ((try? String(contentsOfFile: log, encoding: .utf8)) ?? "").split(separator: "\n").count }
+    activateReceiver()
+    wait("native receiver active") { NSWorkspace.shared.frontmostApplication?.executableURL?.lastPathComponent == "receiver" }
+    openImages()
+    wait("Images opens") { images().count == 30 }
+    text("grid-243")
+    wait("footer shows selected filename and source app") {
+        nodes(app).contains { (attr($0, "AXValue") as? String)?.contains("grid-243.png · Grid QA") == true }
+    }
+    precondition(!nodes(app).contains { (attr($0, "AXValue") as? String)?.contains("next image") == true })
+    key(13, [.maskCommand, .maskShift])
+    wait("history shortcut switches Images to All without hiding") {
+        images().isEmpty && nodes(app).contains { attr($0, "AXValue") as? String == "All Types" }
+    }
+    openImages()
+    wait("Images shortcut switches All to Images and preserves search") { images().count == 1 && selected().contains("grid-243.png") }
+    let before = records()
+    key(36)
+    wait("actual paste received") { records() > before }
+    openImages()
+    wait("pasted image moves to front of unfiltered history") { selected().hasPrefix("Image 1:") && selected().contains("grid-243.png") && images().count == 30 }
+    key(53)
+    print("PASS: footer details, bidirectional shortcuts, actual paste promotion")
+    exit(0)
+}
 
 if CommandLine.arguments.contains("--doubleclick") {
     let log = CommandLine.arguments.last!
     let before = (try! String(contentsOfFile: log, encoding: .utf8)).split(separator: "\n").count
+    activateReceiver()
     wait("native receiver active") { NSWorkspace.shared.frontmostApplication?.executableURL?.lastPathComponent == "receiver" }
     openImages(); expect(1)
-    let cell = images()[1]
+    let cell = images().first { label($0).contains("grid-243.png") }!
     var point = CGPoint.zero
     var size = CGSize.zero
     AXValueGetValue(attr(cell, "AXPosition") as! AXValue, .cgPoint, &point)
@@ -74,6 +146,7 @@ if CommandLine.arguments.contains("--doubleclick") {
 
 if CommandLine.arguments.contains("--paste") {
     let log = CommandLine.arguments.last!
+    activateReceiver()
     wait("native receiver is active before opening Images") { NSWorkspace.shared.frontmostApplication?.executableURL?.lastPathComponent == "receiver" }
     openImages(); expect(1)
     func scroll(_ amount: Int32) {
@@ -84,13 +157,15 @@ if CommandLine.arguments.contains("--paste") {
     }
     scroll(-80); expect(31)
     scroll(80); expect(1)
-    key(125); expect(2)
+    text("grid-243")
+    wait("selected known file for native paste") { images().count == 1 && selected().contains("grid-243.png") }
     key(36)
     wait("Return delivers the selected image file to the native receiver") {
         (try? String(contentsOfFile: log, encoding: .utf8).contains("grid-243.png")) == true
     }
     openImages(); expect(1)
     wait("paste resets the next opening to the first page") { images().count == 30 }
+    key(125); expect(2)
     key(36)
     wait("Return delivers a copied PNG to the native receiver") {
         (try? String(contentsOfFile: log, encoding: .utf8).contains("image")) == true

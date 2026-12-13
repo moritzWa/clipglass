@@ -29,7 +29,7 @@ the current interface; the video shows an earlier build. All content is syntheti
 - Uses a larger, screen-fitting panel with more rows and a wider preview.
 - Opens larger previews with Right Arrow. Pinch to zoom, scroll to pan, or use the Fit and zoom buttons.
 - Autoplays local videos muted. In the larger preview, click Play/Pause or press Space, and click or drag the timeline dot to seek.
-- Marks clips with X and pastes them in copy order, oldest first.
+- Marks clips with X and pastes them in history order, oldest first.
 - Flattens line breaks and whitespace in list previews so multiline clips are
   recognizable. Full previews and pasted text keep their original formatting.
 
@@ -109,7 +109,8 @@ Read the [installation and troubleshooting guide](docs/INSTALL.md) for prerequis
 
 Fresh installations use **⌘⇧V** for clipboard history and **⌃⌘V** for images.
 The image shortcut opens Images directly and focuses search, keeping an open
-query. The normal history shortcut reopens All Types. Global shortcuts can
+query. The history shortcut switches Images back to All Types without closing
+the panel; pressing it again in All Types closes the panel. Global shortcuts can
 replace app-specific actions, such as plain-text paste, so choose combinations
 that suit your workflow.
 
@@ -150,6 +151,13 @@ older images beyond the initial results. Space opens the selected image's full
 preview, Escape returns to the grid, and Return pastes. Click to select or
 double-click to paste. Type to search OCR and filenames. A new copy does not
 move your selection while browsing; reopening refreshes the grid at the start.
+The footer shows the selected image's name and source app rather than shortcut
+hints. Pasting moves the original clip to the front without making a duplicate
+or changing its source app and original copy date.
+
+New image-file copies retain a private fallback with the original filename if
+an app deletes its temporary attachment. Older Beeper and CleanShot draft paths
+can resolve to an exact timestamped screenshot still in your Shots folder.
 
 Marked clips stay selected across searches and filters. Adjacent text and link clips are joined with a newline. Images and files are pasted as separate native payloads. Switching apps, changing the clipboard, or reopening Clipglass cancels the remaining media queue.
 
@@ -183,7 +191,7 @@ Quick Look and installed preview extensions.
 ## Current limits
 
 - Rich-format clipboard preservation and capture of multiple files at once are not verified.
-- Browsing uses a cached recent list; paging is not implemented.
+- All Types uses a cached recent list. The Images grid supports paging.
 - Type filters search the database before limiting results. Images includes
   image files as well as copied image payloads.
 - Capture, SQLite search, and large-file writes can still block the main thread.

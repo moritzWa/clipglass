@@ -14,6 +14,7 @@ pub fn paste_plan(previews: Vec<Preview>) -> VecDeque<Preview> {
             {
                 last.text.push('\n');
                 last.text.push_str(&preview.text);
+                last.entry_ids.extend(preview.entry_ids);
                 continue;
             }
         }
@@ -27,6 +28,7 @@ mod tests {
     use super::*;
     fn text(value: &str) -> Preview {
         Preview {
+            entry_ids: vec![value.to_string()],
             text: value.into(),
             image_path: None,
             file_path: None,
@@ -43,6 +45,7 @@ mod tests {
         let plan = paste_plan(vec![text("  first\n"), text("second"), text("third\n\n")]);
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].text, "  first\n\nsecond\nthird\n\n");
+        assert_eq!(plan[0].entry_ids.len(), 3);
         assert_eq!(
             paste_plan(vec![text("  single\n\n")])[0].text,
             "  single\n\n"

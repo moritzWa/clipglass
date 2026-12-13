@@ -15,17 +15,19 @@ pub fn paste_keycode() -> u16 {
     keycode_for_char('v').unwrap_or(16)
 }
 
-pub fn post_paste() {
+pub fn post_paste() -> bool {
     if !accessibility_trusted() {
         eprintln!("clip: item copied; automatic paste needs Accessibility permission for Clip.app");
-        return;
+        return false;
     }
     let code = paste_keycode();
     unsafe {
         let down = CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, true);
         let up = CGEventCreateKeyboardEvent(std::ptr::null_mut(), code, false);
         if down.is_null() || up.is_null() {
-            return;
+            if !down.is_null() { CFRelease(down); }
+            if !up.is_null() { CFRelease(up); }
+            return false;
         }
         CGEventSetFlags(down, kCGEventFlagMaskCommand);
         CGEventSetFlags(up, kCGEventFlagMaskCommand);
@@ -34,6 +36,7 @@ pub fn post_paste() {
         CFRelease(down);
         CFRelease(up);
     }
+    true
 }
 
 const kCGHIDEventTap: u32 = 0;
