@@ -55,6 +55,7 @@ struct Ivars {
     current_paste_ids: RefCell<Vec<String>>,
     paste_timer: RefCell<Option<Retained<NSTimer>>>,
     pasting: Cell<bool>,
+    following_newest: Cell<bool>,
     query: RefCell<String>,
     search: RefCell<Option<Retained<NSTextField>>>,
     preview_title: RefCell<Option<Retained<NSTextField>>>,
@@ -211,8 +212,8 @@ define_class!(
         #[unsafe(method(tick:))]
         fn tick(&self, _: &NSTimer) {
             self.poll_hotkey();
-            self.poll_pasteboard();
             self.poll_query();
+            self.poll_pasteboard();
             self.poll_ocr();
             self.poll_thumbnails();
             self.poll_links();
@@ -276,6 +277,7 @@ impl ClipPanel {
             current_paste_ids: RefCell::new(Vec::new()),
             paste_timer: RefCell::new(None),
             pasting: Cell::new(false),
+            following_newest: Cell::new(true),
             query: RefCell::new(String::new()),
             search: RefCell::new(None),
             preview_title: RefCell::new(None),
@@ -843,6 +845,7 @@ impl ClipPanel {
 
     fn show_panel(&self) {
         self.cancel_paste();
+        self.ivars().following_newest.set(true);
         self.ivars().previewing.set(false);
         self.refresh_results();
         if let Some(app) = NSWorkspace::sharedWorkspace()
@@ -950,6 +953,9 @@ impl ClipPanel {
     }
 
     fn set_filter(&self, index: isize) {
+        if index != self.ivars().filter_index.get() {
+            self.ivars().following_newest.set(false);
+        }
         self.ivars().grid_navigation.set(false);
         self.ivars().grid_limit.set(crate::image_grid::PAGE * 2);
         self.ivars().grid_scroll.set(0.0);
@@ -1001,6 +1007,7 @@ impl ClipPanel {
             return;
         }
         *self.ivars().query.borrow_mut() = text.clone();
+        self.ivars().following_newest.set(false);
         self.refresh_results();
     }
 
@@ -1286,6 +1293,7 @@ impl ClipPanel {
     }
 
     fn move_selection(&self, delta: isize) {
+        self.ivars().following_newest.set(false);
         let current = self
             .ivars()
             .table
@@ -1299,6 +1307,7 @@ impl ClipPanel {
     }
 
     fn focus_preview(&self) {
+        self.ivars().following_newest.set(false);
         if self.ivars().previewing.get() || self.ivars().rows.borrow().is_empty() {
             return;
         }
@@ -1359,6 +1368,7 @@ impl ClipPanel {
     }
 
     fn toggle_mark(&self) {
+        self.ivars().following_newest.set(false);
         let row = self
             .ivars()
             .table
@@ -1427,6 +1437,9 @@ impl ClipPanel {
         if self.ivars().pasting.get() {
             return;
         }
+        // A copy may land between the last timer tick and Return.
+        self.poll_query();
+        self.poll_pasteboard();
         let row = self
             .ivars()
             .table
@@ -1669,9 +1682,16 @@ impl ClipPanel {
         {
             let recent = self.ivars().store.borrow().recent(200);
             *self.ivars().recent.borrow_mut() = recent;
-            // A new clipboard item must not steal a selection mid-browse.
-            // show_panel refreshes from the store on the next open.
-            if !self.isVisible() { self.refresh_results(); }
+            // The untouched latest-clip view follows copies (including OCR).
+            // Keep deliberate browsing/search/preview snapshots stable.
+            if !self.isVisible() || (
+                self.ivars().following_newest.get()
+                    && self.ivars().filter_index.get() == 0
+                    && self.ivars().query.borrow().trim().is_empty()
+                    && !self.ivars().previewing.get()
+                    && self.ivars().marked.borrow().is_empty()
+                    && !self.ivars().pasting.get()
+            ) { self.refresh_results(); }
         }
     }
 
@@ -1684,6 +1704,9 @@ impl ClipPanel {
                 | objc2_app_kit::NSEventModifierFlags::Control
                 | objc2_app_kit::NSEventModifierFlags::Option,
         );
+        if matches!(event.keyCode(), 115 | 116 | 119 | 121) {
+            self.ivars().following_newest.set(false);
+        }
         if plain && self.is_image_grid() && !self.ivars().previewing.get() {
             match event.keyCode() {
                 123 | 124 => {
@@ -1941,7 +1964,16 @@ pub fn run() {
     let panel_for_keys = panel.clone();
     let block = RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| -> *mut NSEvent {
         let event_ref = unsafe { event.as_ref() };
+        if event_ref.r#type() == objc2_app_kit::NSEventType::LeftMouseDown {
+            if event_ref.window(panel_for_keys.mtm()).is_some_and(|window| window.windowNumber() == panel_for_keys.windowNumber()) {
+                panel_for_keys.ivars().following_newest.set(false);
+            }
+            return event.as_ptr();
+        }
         if event_ref.r#type() == objc2_app_kit::NSEventType::ScrollWheel {
+            if event_ref.window(panel_for_keys.mtm()).is_some_and(|window| window.windowNumber() == panel_for_keys.windowNumber()) {
+                panel_for_keys.ivars().following_newest.set(false);
+            }
             return if panel_for_keys.handle_grid_scroll(event_ref) { std::ptr::null_mut() } else { event.as_ptr() };
         }
         let settings = panel_for_keys.ivars().settings.borrow().clone();
@@ -1964,7 +1996,7 @@ pub fn run() {
     let block: &'static RcBlock<dyn Fn(std::ptr::NonNull<NSEvent>) -> *mut NSEvent> =
         Box::leak(Box::new(block));
     unsafe {
-        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown | NSEventMask::ScrollWheel, block);
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown | NSEventMask::ScrollWheel | NSEventMask::LeftMouseDown, block);
     }
 
     unsafe {

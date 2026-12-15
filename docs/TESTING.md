@@ -1,5 +1,25 @@
 # Testing
 
+## Copies while history is open
+
+`scripts/copy-follow-e2e.swift` drives the native app and paste receiver in the
+muted macOS VM. Use an isolated HOME with history set to Command+Shift+keycode
+13, grant the harness Accessibility, and pass the app PID and receiver log.
+It uses TRex 2.0.0's native clear/writeObjects transaction. The untouched All
+view must show the new text and Return must deliver its exact bytes, including
+newlines. A copy immediately before Return is covered too. Navigation (even
+back to row zero), expanded previews, marks and searches must stay pinned.
+The existing image-grid harness covers background-copy selection stability.
+The regression failed on the previous app with the old preview still selected
+while the pasteboard already contained `Paused\n3`. The fixed app passed the
+native receiver checks. Real TRex 2.0.0 also captured the Information label from
+the open panel: the preview followed the OCR result and Return delivered
+`Information`, not the previous clip, to the receiver.
+
+The stale-panel regression is distinct from OCR latency. TRex may still be
+recognizing a capture when Return is pressed. Clipglass can follow a result
+only after TRex actually writes it to the pasteboard.
+
 ## Native image grid
 
 The December 13 follow-up passed native VM checks for filename/app footer text,
