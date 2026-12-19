@@ -58,6 +58,12 @@ inside the VM. Run its normal mode once per fresh history, then its paste and
 double-click modes with the native receiver active and its log path as the last
 argument.
 
+The December 18 follow-up checks that the Images search field reads "Search text
+inside images", that a typed query adds `Text matches for "<query>"` and the
+highlighted matching snippet to the footer, and that an empty result says no
+images contain the query. Image searches list newest matches first. Run `--paste`
+after the normal mode on the same history, since it needs the PNG that mode copies.
+
 Warm image queries in this fixture had p95 0.20 ms for 60 rows, 0.42 ms for 210,
 and 0.61 ms for all 243. These are database timings, not UI latency. Rendering
 uses only 30 buttons; its separate cache holds at most 90 thumbnails at 384 px.

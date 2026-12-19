@@ -199,13 +199,17 @@ key(116); expect(211)
 // Typing from grid navigation focuses search, without dropping its first letter.
 text("grid-002")
 wait("filename search narrows the grid") { images().count == 1 && selected().contains("grid-002.png") }
+wait("search box and footer say the grid is filtered by text") {
+    nodes(app).contains { attr($0, "AXPlaceholderValue") as? String == "Search text inside images" } &&
+    nodes(app).contains { (attr($0, "AXValue") as? String)?.hasPrefix("Text matches for \"grid-002\" · 1–1") == true }
+}
 key(125)
 key(49)
 wait("Space opens the full preview") { images().isEmpty && nodes(app).contains { label($0).contains("Preview of grid-002.png") } }
 key(53)
 wait("Escape restores filtered grid") { images().count == 1 && selected().contains("grid-002.png") }
 key(0, .maskCommand); text("no-such-grid-image")
-wait("empty image search has no stale thumbnails") { images().isEmpty && nodes(app).contains { attr($0, "AXValue") as? String == "No images match" } }
+wait("empty image search has no stale thumbnails") { images().isEmpty && nodes(app).contains { attr($0, "AXValue") as? String == "No images contain \"no-such-grid-image\" · clear the search to see every image" } }
 key(53)
 openImages()
 wait("reopening clears search and resets to newest") { images().count == 30 && selected().hasPrefix("Image 1:") }
