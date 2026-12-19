@@ -289,7 +289,31 @@ impl Store {
                 .map(|rows| rows.filter_map(Result::ok).collect())
                 .unwrap_or_default();
         }
-        self.ranked_search(&terms, limit, &predicate, kind != Some("image"))
+        if kind == Some("image") {
+            return self.recent_image_matches(&terms, limit, &predicate);
+        }
+        self.ranked_search(&terms, limit, &predicate, true)
+    }
+
+    /// Image searches match OCR text and filenames, so newest-first is easier
+    /// to scan than relevance tiers: exact words no longer outrank a newer
+    /// screenshot that only contains a longer word such as "images".
+    fn recent_image_matches(&self, terms: &[String], limit: usize, predicate: &str) -> Vec<Hit> {
+        let fts = terms.iter().map(|s| format!("\"{s}\"*")).collect::<Vec<_>>().join(" AND ");
+        let sql = format!(
+            "SELECT e.id,COALESCE(e.title,''),e.created_at,COALESCE(e.source_name,''),COALESCE(e.categories,''),COALESCE(e.source_path,''),snippet(entry_search,-1,char(1),char(2),'…',24) FROM entry_search s JOIN entries e ON e.id=s.entry_id WHERE entry_search MATCH ?1 AND ({predicate}) ORDER BY COALESCE(e.updated_at,e.created_at) DESC,e.id DESC LIMIT ?2"
+        );
+        let Ok(mut stmt) = self.conn.prepare_cached(&sql) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![fts, limit as i64], |r| {
+            let mut hit = row_hit(r)?;
+            hit.excerpt = Some(compact_excerpt(&r.get::<_, String>(6)?));
+            Ok(hit)
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
     }
 
     fn ranked_search(
@@ -1488,6 +1512,22 @@ mod tests {
             link_id
         );
         assert_eq!(f.store.search("minimally", 80)[0].id, link_id);
+    }
+
+    #[test]
+    fn image_search_lists_newest_matches_first_even_for_longer_words() {
+        let mut f = Fixture::new();
+        let mut ids = Vec::new();
+        for (bytes, text) in [(&b"one"[..], "image grid"), (b"two", "images folder"), (b"three", "unrelated")] {
+            assert!(f.store.insert_image(bytes, "png", None));
+            let id = f.store.recent(1)[0].id.clone();
+            f.store.finish_ocr(&crate::ocr::Completed { id: id.clone(), text: Ok(text.into()) }).unwrap();
+            ids.push(id);
+        }
+        let hits = f.store.filtered("image", 10, Some("image"));
+        assert_eq!(hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(), vec![ids[1].clone(), ids[0].clone()]);
+        let (_, spans) = excerpt_spans(hits[0].excerpt.as_ref().unwrap());
+        assert!(!spans.is_empty());
     }
 
     #[test]

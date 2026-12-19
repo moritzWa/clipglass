@@ -796,11 +796,25 @@ impl ClipPanel {
             }
         }
         if let Some(caption) = self.ivars().grid_caption.borrow().as_ref() {
-            let text = if rows.is_empty() { "No images match".to_string() } else {
-                let hit = &rows[selected.min(rows.len() - 1)];
-                format!("{}–{}    {}", start + 1, (start + PAGE).min(rows.len()), crate::image_grid::details(&hit.title, &hit.source, store.thumbnail_path(&hit.id).is_none()))
+            let query = self.ivars().query.borrow().clone();
+            let (text, spans) = match rows.get(selected.min(rows.len().saturating_sub(1))) {
+                None => crate::image_grid::caption(&query, 0, 0, "", None),
+                Some(hit) => crate::image_grid::caption(&query, start, (start + PAGE).min(rows.len()), &crate::image_grid::details(&hit.title, &hit.source, store.thumbnail_path(&hit.id).is_none()), hit.excerpt.as_deref()),
             };
-            caption.setStringValue(&NSString::from_str(&text));
+            if spans.is_empty() {
+                caption.setStringValue(&NSString::from_str(&text));
+            } else {
+                let attributed = objc2_foundation::NSMutableAttributedString::initWithString(objc2_foundation::NSMutableAttributedString::alloc(), &NSString::from_str(&text));
+                let length = text.encode_utf16().count();
+                unsafe {
+                    attributed.addAttribute_value_range(objc2_app_kit::NSFontAttributeName, &objc2_app_kit::NSFont::systemFontOfSize(12.0), objc2_foundation::NSRange::new(0, length));
+                    attributed.addAttribute_value_range(objc2_app_kit::NSForegroundColorAttributeName, &objc2_app_kit::NSColor::secondaryLabelColor(), objc2_foundation::NSRange::new(0, length));
+                    for (s, l) in spans {
+                        attributed.addAttribute_value_range(objc2_app_kit::NSFontAttributeName, &objc2_app_kit::NSFont::boldSystemFontOfSize(12.0), objc2_foundation::NSRange::new(s, l));
+                    }
+                }
+                caption.setAttributedStringValue(&attributed);
+            }
             caption.setToolTip(Some(&NSString::from_str(&text)));
         }
     }
@@ -960,6 +974,9 @@ impl ClipPanel {
         self.ivars().grid_limit.set(crate::image_grid::PAGE * 2);
         self.ivars().grid_scroll.set(0.0);
         self.ivars().filter_index.set(index);
+        if let Some(search) = self.ivars().search.borrow().as_ref() {
+            search.setPlaceholderString(Some(if index == 3 { ns_string!("Search text inside images") } else { ns_string!("Type to filter entries…") }));
+        }
         if let Some(filter) = self.ivars().filter.borrow().as_ref() {
             filter.selectItemAtIndex(index);
         }
